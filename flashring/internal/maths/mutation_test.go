@@ -120,31 +120,31 @@ func TestBestTuple_StrictGreaterBeatsEqual(t *testing.T) {
 }
 
 func TestGenerateRefinedGrid_DirectionAndValues(t *testing.T) {
-	// `wf := base.WFreq + i*delta` — flipping `+` to `-` mirrors the grid.
-	// `wf > 0 && la > 0` — strict positive excludes zero; `>=` would let
-	// (0, x) and (x, 0) leak in.
+	// `base · e^(i·delta)` — flipping the sign or swapping `*` for `+` changes
+	// the values; the WFreq/WLA axes must vary independently.
 	est := NewEstimator(0.5, 0.5)
 	g := NewGridSearchEstimator(time.Hour, []WeightTuple{{WFreq: 0.5, WLA: 0.5}}, est, 0.001)
-	refined, ok := g.GenerateRefinedGrid(WeightTuple{WFreq: 0.5, WLA: 0.5}, 1, 0.5)
+	refined, ok := g.GenerateRefinedGrid(WeightTuple{WFreq: 0.5, WLA: 0.5}, 1, math.Ln2)
 	if !ok {
 		t.Fatal("GenerateRefinedGrid returned ok=false unexpectedly")
 	}
-	// Steps=1, delta=0.5 around (0.5, 0.5) produces a 3x3 grid centered there.
-	// The four cells where either coord is zero must be excluded (wf > 0 && la > 0).
-	// Surviving offsets: (-1,-1)=(0,0) excluded; (-1,0)=(0,0.5) excluded; (-1,1)=(0,1) excluded;
-	// (0,-1)=(0.5,0) excluded; center (0,0) skipped; (0,1)=(0.5,1) kept;
-	// (1,-1)=(1,0) excluded; (1,0)=(1,0.5) kept; (1,1)=(1,1) kept.
-	want := map[WeightTuple]bool{
-		{WFreq: 0.5, WLA: 1.0}: true,
-		{WFreq: 1.0, WLA: 0.5}: true,
-		{WFreq: 1.0, WLA: 1.0}: true,
+	// Steps=1, delta=ln2 around (0.5, 0.5): each axis takes 0.25, 0.5 or 1,
+	// giving the 3x3 grid minus the centre.
+	axis := []float64{0.25, 0.5, 1}
+	var want []WeightTuple
+	for _, wf := range axis {
+		for _, la := range axis {
+			if wf != 0.5 || la != 0.5 {
+				want = append(want, WeightTuple{WFreq: wf, WLA: la})
+			}
+		}
 	}
 	if len(refined) != len(want) {
-		t.Fatalf("refined size = %d, want %d (positive-only filter mis-fires)", len(refined), len(want))
+		t.Fatalf("refined size = %d, want %d", len(refined), len(want))
 	}
-	for _, r := range refined {
-		if !want[r] {
-			t.Errorf("refined contains unexpected tuple %+v", r)
+	for k, r := range refined {
+		if math.Abs(r.WFreq-want[k].WFreq) > 1e-12 || math.Abs(r.WLA-want[k].WLA) > 1e-12 {
+			t.Errorf("refined[%d] = %+v, want %+v", k, r, want[k])
 		}
 	}
 }

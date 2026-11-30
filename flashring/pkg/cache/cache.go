@@ -57,8 +57,12 @@ type Config struct {
 	MemtableSize int32
 
 	ReWriteScoreThreshold float32
-	GridSearchEpsilon     float64
-	SampleDuration        time.Duration
+	// GridSearchEpsilon is the relative step at which the weight search
+	// stops refining: refinement multiplies weights by e^(±delta), starting
+	// at delta 0.5 and halving each pass, until delta < epsilon. 0.05 stops
+	// at about 5% steps; each extra halving costs a 25-tuple pass.
+	GridSearchEpsilon float64
+	SampleDuration    time.Duration
 
 	// GridSearchEnabled turns on the online search for the rewrite-score
 	// weights: the cache samples its own hit rate and feeds the predictor,
@@ -171,16 +175,21 @@ type WrapCache struct {
 // three samples to be ranked, so SampleDuration should be several times this.
 const hitRateSampleInterval = 10 * time.Second
 
+// defaultWeights is the grid search's starting grid: {0.01, 0.1, 1} on each
+// axis, a decade apart because a weight only enters the score as w·x and the
+// right scale depends on the workload. Multiplicative refinement (about ×5.75
+// either way at epsilon 0.09) then covers ~0.002–6 with no gaps. The first
+// tuple is the live weight when the search is off, so (0.1, 0.1) stays first.
 var defaultWeights = []maths.WeightTuple{
 	{WFreq: 0.1, WLA: 0.1},
-	{WFreq: 0.45, WLA: 0.1},
-	{WFreq: 0.9, WLA: 0.1},
-	{WFreq: 0.1, WLA: 0.45},
-	{WFreq: 0.45, WLA: 0.45},
-	{WFreq: 0.9, WLA: 0.45},
-	{WFreq: 0.1, WLA: 0.9},
-	{WFreq: 0.45, WLA: 0.9},
-	{WFreq: 0.9, WLA: 0.9},
+	{WFreq: 0.01, WLA: 0.1},
+	{WFreq: 1, WLA: 0.1},
+	{WFreq: 0.01, WLA: 0.01},
+	{WFreq: 0.1, WLA: 0.01},
+	{WFreq: 1, WLA: 0.01},
+	{WFreq: 0.01, WLA: 1},
+	{WFreq: 0.1, WLA: 1},
+	{WFreq: 1, WLA: 1},
 }
 
 // NewWrapCache constructs a sharded WrapCache backed by files under

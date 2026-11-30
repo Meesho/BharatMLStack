@@ -1,6 +1,7 @@
 package maths
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -225,8 +226,7 @@ func TestGenerateRefinedGrid_RespectsSteps(t *testing.T) {
 	if !ok {
 		t.Fatal("GenerateRefinedGrid returned ok=false for delta >> epsilon")
 	}
-	// (2*1+1)^2 - 1 = 8 candidates. All have wf,la > 0 since base 5,5 and
-	// delta 0.5 keeps everything positive.
+	// (2*1+1)^2 - 1 = 8 candidates.
 	if len(refined) != 8 {
 		t.Fatalf("refined len = %d, want 8", len(refined))
 	}
@@ -246,25 +246,73 @@ func TestGenerateRefinedGrid_EpsilonAbort(t *testing.T) {
 	}
 }
 
-func TestGenerateRefinedGrid_NegativeCandidatesSkipped(t *testing.T) {
+// A step larger than the base would have gone negative under additive
+// refinement; multiplicative steps keep every candidate positive, so none
+// is dropped.
+func TestGenerateRefinedGrid_LargeDeltaStaysPositive(t *testing.T) {
 	g, _ := newGSE(t, time.Hour)
 
-	// base (1, 1) with delta=2 and steps=1 → some candidates go negative or
-	// zero (e.g. 1 + (-1)*2 = -1) and are filtered. With i,j in [-1,0,1]^2
-	// minus origin, 8 candidates total; (-1,-1),(-1,0),(-1,1),(0,-1),(0,1),
-	// (1,-1),(1,0),(1,1) → after >0 filter, only (1,0)→(3,1) and (0,1)→(1,3)
-	// and (1,1)→(3,3) survive.
-	refined, ok := g.GenerateRefinedGrid(WeightTuple{WFreq: 1, WLA: 1}, 1, 2.0)
+	refined, ok := g.GenerateRefinedGrid(WeightTuple{WFreq: 0.01, WLA: 0.01}, 2, 2.0)
 	if !ok {
 		t.Fatal("ok = false for valid grid")
 	}
+	if len(refined) != 24 {
+		t.Fatalf("refined len = %d, want 24", len(refined))
+	}
 	for _, r := range refined {
-		if r.WFreq <= 0 || r.WLA <= 0 {
-			t.Fatalf("non-positive candidate slipped through: %+v", r)
+		if !(r.WFreq > 0) || !(r.WLA > 0) {
+			t.Fatalf("non-positive candidate: %+v", r)
 		}
 	}
-	if len(refined) >= 8 {
-		t.Fatalf("expected some candidates filtered, got %d", len(refined))
+}
+
+// Refining around w and around 100·w gives the same grid scaled by 100:
+// the zoom is relative, so a small weight is searched as finely as a large one.
+func TestGenerateRefinedGrid_ScaleFree(t *testing.T) {
+	g, _ := newGSE(t, time.Hour)
+
+	small, _ := g.GenerateRefinedGrid(WeightTuple{WFreq: 0.01, WLA: 0.02}, 2, 0.5)
+	large, _ := g.GenerateRefinedGrid(WeightTuple{WFreq: 1, WLA: 2}, 2, 0.5)
+	if len(small) != len(large) {
+		t.Fatalf("len small = %d, large = %d", len(small), len(large))
+	}
+	for k := range small {
+		if math.Abs(large[k].WFreq/small[k].WFreq-100) > 1e-9 || math.Abs(large[k].WLA/small[k].WLA-100) > 1e-9 {
+			t.Fatalf("candidate %d: small %+v, large %+v — not a ×100 scaling", k, small[k], large[k])
+		}
+	}
+}
+
+// End to end: a hit rate peaking at weights outside the initial grid's span
+// (one below it, one above) is found; additive ±0.1 steps from the
+// 0.1/0.45/0.9 grid could never go below 0.1.
+func TestRecordHitRate_ConvergesOutsideInitialGrid(t *testing.T) {
+	target := WeightTuple{WFreq: 0.02, WLA: 2.5}
+	grid := []WeightTuple{}
+	for _, la := range []float64{0.1, 0.45, 0.9} {
+		for _, wf := range []float64{0.1, 0.45, 0.9} {
+			grid = append(grid, WeightTuple{WFreq: wf, WLA: la})
+		}
+	}
+	est := NewEstimator(grid[0].WFreq, grid[0].WLA)
+	g := NewGridSearchEstimator(0, grid, est, 0.01)
+
+	hitRate := func(w WeightTuple) float64 {
+		df, dl := math.Log(w.WFreq/target.WFreq), math.Log(w.WLA/target.WLA)
+		return 0.9 - 0.01*(df*df+dl*dl)
+	}
+	for i := 0; i < 100000 && g.IsGridSearchActive(); i++ {
+		g.RecordHitRate(hitRate(est.Weights()))
+	}
+	if g.IsGridSearchActive() {
+		t.Fatal("search still active after 100000 samples")
+	}
+	got := est.Weights()
+	if r := got.WFreq / target.WFreq; r < 0.9 || r > 1.1 {
+		t.Errorf("WFreq = %v, want within 10%% of %v", got.WFreq, target.WFreq)
+	}
+	if r := got.WLA / target.WLA; r < 0.9 || r > 1.1 {
+		t.Errorf("WLA = %v, want within 10%% of %v", got.WLA, target.WLA)
 	}
 }
 
@@ -343,7 +391,7 @@ func TestRecordHitRate_FullSweepConverges_StopsSearch(t *testing.T) {
 	// refinement converges and flips stopGridSearch.
 	tuples := defaultTuples()
 	est := NewEstimator(tuples[0].WFreq, tuples[0].WLA)
-	g := NewGridSearchEstimator(time.Nanosecond, tuples, est, 0.5)
+	g := NewGridSearchEstimator(time.Nanosecond, tuples, est, 2*initialRefineDelta)
 
 	// Each tuple needs >=3 trials so BestTuple picks a winner.
 	for _, tup := range tuples {
@@ -440,6 +488,24 @@ func TestCalculateRewriteScore_ZeroMaxMemTableCount_NoPanic(t *testing.T) {
 
 // The refinement step halves each pass, so a search fed steady samples
 // stops once the step is below epsilon instead of refining forever.
+// Pins the pass count documented in CHANGELOG v0.4.0:
+// floor(log2(0.5/epsilon)) + 1 for epsilon <= 0.5, else 0.
+func TestRecordHitRate_RefinementPassCount(t *testing.T) {
+	for _, tc := range []struct {
+		epsilon float64
+		passes  int
+	}{{0.09, 3}, {0.25, 2}, {0.3, 1}, {0.5, 1}, {0.51, 0}, {0.01, 6}} {
+		est := NewEstimator(0.5, 0.5)
+		g := NewGridSearchEstimator(0, []WeightTuple{{WFreq: 0.5, WLA: 0.5}}, est, tc.epsilon)
+		for i := 0; i < 10000 && g.IsGridSearchActive(); i++ {
+			g.RecordHitRate(0.8)
+		}
+		if want := initialRefineDelta / float64(int(1)<<tc.passes); g.IsGridSearchActive() || g.delta != want {
+			t.Errorf("epsilon %v: active=%v delta=%v, want %d passes (delta %v)", tc.epsilon, g.IsGridSearchActive(), g.delta, tc.passes, want)
+		}
+	}
+}
+
 func TestRecordHitRate_ShrinkingDeltaConverges(t *testing.T) {
 	est := NewEstimator(0.5, 0.5)
 	g := NewGridSearchEstimator(0, []WeightTuple{{WFreq: 0.5, WLA: 0.5}}, est, 0.01)
@@ -450,8 +516,8 @@ func TestRecordHitRate_ShrinkingDeltaConverges(t *testing.T) {
 	if g.IsGridSearchActive() {
 		t.Fatal("search still active after 10000 samples")
 	}
-	// 0.1, 0.05, 0.025, 0.0125 refine; 0.00625 < epsilon stops.
-	if want := initialRefineDelta / 16; g.delta != want {
+	// 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625 refine; 0.0078125 < epsilon stops.
+	if want := initialRefineDelta / 64; g.delta != want {
 		t.Fatalf("delta = %v, want %v", g.delta, want)
 	}
 	// A flat hit rate carries no signal, so the incumbent must survive

@@ -14,10 +14,14 @@ const (
 	missBaseline = float64(1e-9)
 
 	// refineSteps and initialRefineDelta shape the zoom-in: each pass tries
-	// the (2*refineSteps+1)^2-1 neighbours of the best tuple at the current
-	// delta, then halves delta. The search stops once delta is below epsilon.
+	// the (2*refineSteps+1)^2-1 neighbours base·e^(i·delta) of the best
+	// tuple, then halves delta. Steps are multiplicative so the search zooms
+	// at the same relative precision whatever the weights' scale (a weight
+	// enters the score only as w·x); delta and epsilon are log-ratios. The
+	// first pass reaches e^±1 ≈ ×0.37..×2.7 of the best tuple, and the
+	// search stops once delta is below epsilon.
 	refineSteps        = 2
-	initialRefineDelta = 0.1
+	initialRefineDelta = 0.5
 )
 
 type WeightTuple struct {
@@ -164,22 +168,23 @@ func (g *GridSearchEstimator) BestTuple() WeightTuple {
 	return best
 }
 
+// GenerateRefinedGrid returns the neighbours base·e^(i·delta) for i, j in
+// [-steps, steps] (minus base itself), or ok=false once delta is below
+// epsilon. Scaling a positive base keeps every candidate positive.
 func (g *GridSearchEstimator) GenerateRefinedGrid(base WeightTuple, steps int, delta float64) ([]WeightTuple, bool) {
-	refined := make([]WeightTuple, 0, (2*steps+1)*(2*steps+1))
+	if delta < g.epsilon {
+		return nil, false
+	}
+	refined := make([]WeightTuple, 0, (2*steps+1)*(2*steps+1)-1)
 	for i := -steps; i <= steps; i++ {
 		for j := -steps; j <= steps; j++ {
-
 			if i == 0 && j == 0 {
 				continue
 			}
-			wf := base.WFreq + float64(i)*delta
-			la := base.WLA + float64(j)*delta
-			if math.Abs(wf-base.WFreq) < g.epsilon && math.Abs(la-base.WLA) < g.epsilon {
-				return refined, false
-			}
-			if wf > 0 && la > 0 {
-				refined = append(refined, WeightTuple{wf, la})
-			}
+			refined = append(refined, WeightTuple{
+				WFreq: base.WFreq * math.Exp(float64(i)*delta),
+				WLA:   base.WLA * math.Exp(float64(j)*delta),
+			})
 		}
 	}
 	return refined, true

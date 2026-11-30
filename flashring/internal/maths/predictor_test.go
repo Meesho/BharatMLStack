@@ -330,7 +330,7 @@ func TestGridSearchRefinement(t *testing.T) {
 			t.Error("Expected ok=true when delta > epsilon (refinement still useful)")
 		}
 		// 3x3 grid minus the center = 8 points; all have positive wf and la
-		// (base 0.2 ± 0.1 yields 0.1..0.3)
+		// (base 0.2 × e^±0.1)
 		if len(refined) != 8 {
 			t.Errorf("Expected 8 refined tuples, got %d", len(refined))
 		}
@@ -352,7 +352,7 @@ func TestGridSearchRefinement(t *testing.T) {
 		if !ok {
 			t.Error("Expected ok=true when delta >> epsilon")
 		}
-		// 5x5 grid minus center = 24 points; all positive (0.3..0.7)
+		// 5x5 grid minus center = 24 points
 		if len(refined) != 24 {
 			t.Errorf("Expected 24 refined tuples, got %d", len(refined))
 		}
