@@ -193,7 +193,7 @@ Raw execution of Large Language Models is inherently expensive and memory-intens
 <p>High-performance LLM inference is fundamentally a systems engineering problem: memory efficiency, kernel execution, batching strategy, and parallelism determine real-world latency and throughput. Techniques such as paged KV caching, aggressive quantization, kernel fusion, and inflight batching improve GPU utilization while reducing latency and memory pressure.</p>
 <p>These optimizations enable the platform to deliver sub-second responses, sustain high concurrency, and efficiently serve both lightweight and long-context workloads. By continuously optimizing across the full inference stack, we keep LLM serving scalable, cost-efficient, and production-ready for real-time AI applications.</p>]]></content>
         <author>
-            <name>Jaya Kumar</name>
+            <name>Jaya Kommuru</name>
             <uri>https://github.com/jayakommuru</uri>
         </author>
         <category label="llm" term="llm"/>
@@ -399,7 +399,7 @@ Because of these differences — sequential generation, growing memory requireme
 <li>Online Evaluation &amp; Guardrails: We are integrating a lightweight "Trust Layer" into the proxy. This will allow for low-latency input/output filtering (Guardrails) and asynchronous "LLM-as-a-Judge" evaluation pipelines to monitor response quality in production, not just system health.</li>
 </ul>]]></content>
         <author>
-            <name>Jaya Kumar</name>
+            <name>Jaya Kommuru</name>
             <uri>https://github.com/jayakommuru</uri>
         </author>
         <category label="llm" term="llm"/>
@@ -496,7 +496,7 @@ With no time to waste, we moved 30% of real-time ML traffic to our self-hosted T
             <uri>https://github.com/Adit2607</uri>
         </author>
         <author>
-            <name>Jaya Kumar</name>
+            <name>Jaya Kommuru</name>
             <uri>https://github.com/jayakommuru</uri>
         </author>
         <author>
