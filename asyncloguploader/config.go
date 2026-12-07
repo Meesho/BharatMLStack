@@ -2,6 +2,7 @@ package asyncloguploader
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -15,6 +16,12 @@ type Config struct {
 	LogFilePath         string // Path to log file (required)
 	MaxFileSize         int64  // Maximum file size before rotation (0 = disabled)
 	PreallocateFileSize int64  // Size to preallocate using fallocate (0 = disabled)
+
+	// RotateInterval closes the current file at every wall-clock boundary of this length (local time,
+	// counted from midnight; time.Hour = on the hour), whatever its size. Partly filled buffers are
+	// written out first, so each file holds one window and is uploaded about one scan interval after the
+	// window ends. 0 = disabled (size-based rotation only). Must be at least a minute and divide 24h.
+	RotateInterval time.Duration
 
 	// Flush timing
 	FlushInterval time.Duration // Periodic flush trigger (default: 10s)
@@ -41,6 +48,15 @@ type GCSUploadConfig struct {
 	RetryDelay          time.Duration // Delay between retries (default: 5s)
 	GRPCPoolSize        int           // gRPC connection pool size (default: 64)
 	ScanInterval        time.Duration // How often to scan log dir for .log files (default: 10s)
+
+	// Zstd copy (optional, default off). When ZstdEnabled, each file is also compressed whole into
+	// one zstd frame and uploaded as {ZstdObjectPrefix}/{event}/{date}/{hour}/{file}.log.zst: the same
+	// path as the raw object with the prefix swapped and ".zst" appended. Decompressing it gives back
+	// the .log bytes unchanged, so readers need no format change.
+	ZstdEnabled      bool   // Upload a zstd copy of every file
+	ZstdLevel        int    // zstd level 1-22 (default: 3); mapped to the nearest klauspost/compress level
+	ZstdObjectPrefix string // Object prefix for the .log.zst copies (required when ZstdEnabled; must differ from ObjectPrefix)
+	ZstdOnly         bool   // Upload only the .log.zst, not the raw .log (requires ZstdEnabled; default false = upload both)
 }
 
 // SSDConfig holds configuration for SSD lifecycle management
@@ -128,6 +144,10 @@ func (c *Config) Validate() error {
 		c.FlushTimeout = 10 * time.Millisecond
 	}
 
+	if c.RotateInterval < 0 || (c.RotateInterval > 0 && (c.RotateInterval < time.Minute || (24*time.Hour)%c.RotateInterval != 0)) {
+		return fmt.Errorf("RotateInterval must be 0 or at least 1m and divide 24h evenly, got %s", c.RotateInterval)
+	}
+
 	// Validate GCS config if provided
 	if c.GCSUploadConfig != nil {
 		if err := c.GCSUploadConfig.Validate(); err != nil {
@@ -196,6 +216,25 @@ func (g *GCSUploadConfig) Validate() error {
 
 	if g.ScanInterval <= 0 {
 		g.ScanInterval = 10 * time.Second
+	}
+
+	if g.ZstdOnly && !g.ZstdEnabled {
+		return fmt.Errorf("ZstdOnly requires ZstdEnabled")
+	}
+	if g.ZstdEnabled {
+		if g.ZstdLevel == 0 {
+			g.ZstdLevel = 3
+		}
+		if g.ZstdLevel < 1 || g.ZstdLevel > 22 {
+			return fmt.Errorf("ZstdLevel must be between 1 and 22, got %d", g.ZstdLevel)
+		}
+		zp := strings.Trim(g.ZstdObjectPrefix, "/")
+		if zp == "" {
+			return fmt.Errorf("ZstdObjectPrefix is required when ZstdEnabled")
+		}
+		if zp == strings.Trim(g.ObjectPrefix, "/") {
+			return fmt.Errorf("ZstdObjectPrefix must differ from ObjectPrefix")
+		}
 	}
 
 	return nil

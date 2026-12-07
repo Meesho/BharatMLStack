@@ -22,10 +22,14 @@ const (
 	MetricLogBytesFlushDuration      = "logBytesFlushDuration"
 	MetricFileWriterWriteDuration    = "fileWriterWriteDuration"
 	MetricFileWriterRotationCount    = "fileWriterRotationCount"
+	MetricFileWriterTimeRotation     = "fileWriterTimeRotationCount"
 	MetricUploadFile                 = "uploadFile"
 	MetricUploadFileFailed           = "uploadFileFailed"
 	MetricUploadFileDuration         = "uploadFileDuration"
 	MetricUploadBytes                = "uploadBytes"
+	MetricUploadZstdBytes            = "uploadZstdBytes"
+	MetricUploadZstdFailed           = "uploadZstdFailed"
+	MetricZstdCompressDuration       = "zstdCompressDuration"
 	MetricFileRenameFailed           = "fileRenameFailed"
 
 	// SSD lifecycle metrics

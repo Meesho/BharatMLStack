@@ -141,6 +141,7 @@ type Config struct {
     LogFilePath         string        // Base log file path (required)
     MaxFileSize         int64         // Max file size before rotation (0 = disabled)
     PreallocateFileSize int64         // Preallocation size (0 = disabled)
+    RotateInterval      time.Duration // Close the file on every wall-clock boundary, e.g. time.Hour (0 = disabled)
     FlushInterval       time.Duration // Periodic flush interval (default: 10s)
     FlushTimeout        time.Duration // Write completion timeout (default: 10ms)
     GCSUploadConfig     *GCSUploadConfig // Optional: GCS upload config (scans log dir)
@@ -159,6 +160,10 @@ type GCSUploadConfig struct {
     RetryDelay          time.Duration // Retry delay (default: 5s)
     GRPCPoolSize        int           // gRPC connection pool size (default: 64)
     ScanInterval        time.Duration // Scan log dir for .log files (default: 10s)
+    ZstdEnabled         bool          // Also upload a whole-file zstd copy (default: false)
+    ZstdLevel           int           // zstd level 1-22 (default: 3)
+    ZstdObjectPrefix    string        // Prefix for the .log.zst copies (required when ZstdEnabled)
+    ZstdOnly            bool          // Upload only the .log.zst, not the .log (default: false)
 }
 ```
 
@@ -212,6 +217,16 @@ The flush threshold is fixed at 25% of shards. When 25% of shards are ready, a b
 - **Medium files (500MB)**: Balanced (recommended)
 - **Large files (1GB+)**: Less frequent uploads, longer processing time
 
+#### Time-based rotation
+
+Size alone never closes a file on a quiet logger, and records smaller than a shard stay in memory until
+the shard fills. With `RotateInterval` set (for example `time.Hour`), at every wall-clock boundary
+(local time, counted from midnight, so `time.Hour` means on the hour in the process time zone) the
+logger writes out every buffer holding data, partly filled ones included, and closes the current file
+whatever its size. Each file then holds one window, its name carries the window's hour, and it is
+uploaded about one `ScanInterval` after the window ends. A file with nothing written in the window is
+deleted instead of uploaded. Size-based rotation (`MaxFileSize`) keeps working inside a window.
+
 ## File Format
 
 Each log file contains shard buffers with the following format:
@@ -249,6 +264,23 @@ When `GCSUploadConfig` is provided, completed log files are automatically upload
 The module handles GCS's 32-chunk compose limit:
 - **≤32 chunks**: Single compose operation
 - **>32 chunks**: Multi-level compose (intermediate objects)
+
+### zstd Copies
+
+With `ZstdEnabled`, each file is compressed whole into one zstd frame (declared content size, with
+checksum) and uploaded to the same path under `ZstdObjectPrefix` with `.zst` appended:
+
+```
+{ObjectPrefix}/{event}/{date}/{hour}/{file}.log      raw
+{ZstdObjectPrefix}/{event}/{date}/{hour}/{file}.log.zst  zstd copy
+```
+
+Decompressing a copy gives the `.log` bytes unchanged, so the file format for readers does not change.
+When the raw `.log` is uploaded too (the default), the copy records the `.log` object generation under the
+`ilc-src-generation` metadata key so readers can detect a stale copy, and a failed copy is counted
+(`uploadZstdFailed`) without failing the upload. With `ZstdOnly`, the copy is the only upload: a failure
+is retried and the local file is kept until it succeeds. Compression is single-threaded on the upload
+worker, off the logging hot path. Metrics: `uploadZstdBytes`, `uploadZstdFailed`, `zstdCompressDuration`.
 
 ### GCS Credentials
 

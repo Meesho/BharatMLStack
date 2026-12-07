@@ -169,8 +169,25 @@ func (l *Logger) flushWorker() {
 	flushList := make([]*Buffer, 0, l.shardCollection.NumShards()*2) // *2 for both buffers
 	uniqueShards := make(map[uint32]bool)                            // Track unique shards for threshold
 
+	// Time-based rotation (Config.RotateInterval): runs here, on the only goroutine that writes the file.
+	var rotateTimer *time.Timer
+	var rotateC <-chan time.Time // nil (never fires) when RotateInterval is 0
+	if l.config.RotateInterval > 0 {
+		rotateTimer = time.NewTimer(time.Until(nextBoundary(time.Now(), l.config.RotateInterval)))
+		defer rotateTimer.Stop()
+		rotateC = rotateTimer.C
+	}
+
 	for {
 		select {
+		case <-rotateC:
+			flushList = l.flushAllAndRotate(flushList, windowStart(time.Now(), l.config.RotateInterval))
+			uniqueShards = make(map[uint32]bool)
+			for _, b := range flushList {
+				uniqueShards[b.ShardID()] = true
+			}
+			rotateTimer.Reset(time.Until(nextBoundary(time.Now(), l.config.RotateInterval)))
+
 		case buffer := <-l.flushChan:
 			// Deduplicate: Check if buffer already in list (by pointer)
 			alreadyInList := false
@@ -366,4 +383,66 @@ func (l *Logger) Close() error {
 
 	// Close file writer
 	return l.fileWriter.Close()
+}
+
+// flushAllAndRotate writes every buffer holding data, partly filled ones included, then rotates the file
+// if it was opened before boundary. It must run on the flushWorker goroutine. pending is the worker's
+// not-yet-flushed list; the returned list holds buffers queued again while this ran.
+func (l *Logger) flushAllAndRotate(pending []*Buffer, boundary time.Time) []*Buffer {
+	// 1. Everything already swapped out: queued buffers and inactive buffers still holding data.
+	pending = l.drainInto(pending, false)
+	for _, shard := range l.shardCollection.Shards() {
+		if b := shard.GetInactiveBuffer(); b.HasData() {
+			pending = appendUnique(pending, b)
+		}
+	}
+	if len(pending) > 0 {
+		l.flushBuffers(pending)
+	}
+
+	// 2. Partly filled active buffers: swap them out (the inactive side is empty now) and write them.
+	var active []*Buffer
+	for _, shard := range l.shardCollection.Shards() {
+		if shard.Offset() > headerOffset {
+			shard.trySwap()
+		}
+		for _, b := range shard.GetBuffersWithData() {
+			active = appendUnique(active, b)
+		}
+	}
+	if len(active) > 0 {
+		l.flushBuffers(active)
+	}
+
+	// 3. Close the window's file so the uploader picks it up.
+	if err := l.fileWriter.RotateBefore(boundary); err != nil {
+		logger.Error().Err(err).Msgf("time-based rotation failed (event=%s)", l.eventName)
+	}
+
+	// trySwap also queued the buffers written in step 2; keep only ones that filled up again meanwhile.
+	return l.drainInto(pending[:0], true)
+}
+
+// drainInto moves queued buffers from flushChan into list without blocking. onlyWithData drops buffers
+// that were already written and reset.
+func (l *Logger) drainInto(list []*Buffer, onlyWithData bool) []*Buffer {
+	for {
+		select {
+		case b := <-l.flushChan:
+			if !onlyWithData || b.HasData() {
+				list = appendUnique(list, b)
+			}
+		default:
+			return list
+		}
+	}
+}
+
+func appendUnique(list []*Buffer, b *Buffer) []*Buffer {
+	for _, x := range list {
+		if x == b {
+			return list
+		}
+	}
+	return append(list, b)
 }

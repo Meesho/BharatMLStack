@@ -29,6 +29,10 @@ type SizeFileWriter struct {
 	nextFd       int
 	nextFilePath string
 
+	// When each file was opened (its name carries this timestamp); used by RotateBefore
+	openedAt     time.Time
+	nextOpenedAt time.Time
+
 	// Configuration
 	baseDir             string
 	baseFileName        string
@@ -59,7 +63,8 @@ func NewSizeFileWriter(config Config, metricTags []string) (*SizeFileWriter, err
 
 	// Generate timestamped filename for initial file
 	// Use .log.tmp during active write; rename to .log on rotation/close
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
+	openedAt := time.Now()
+	timestamp := openedAt.Format("2006-01-02_15-04-05")
 	initialPath := filepath.Join(baseDir, generateFileName(baseFileName, podName, timestamp))
 
 	// Open initial file (always starts at offset 0 for new files)
@@ -72,6 +77,7 @@ func NewSizeFileWriter(config Config, metricTags []string) (*SizeFileWriter, err
 		file:                file,
 		fd:                  0, // Not used on non-Linux
 		filePath:            initialPath,
+		openedAt:            openedAt,
 		maxFileSize:         config.MaxFileSize,
 		baseDir:             baseDir,
 		baseFileName:        baseFileName,
@@ -235,7 +241,8 @@ func (fw *SizeFileWriter) rotateIfNeeded() error {
 
 // createNextFile creates a new file for rotation
 func (fw *SizeFileWriter) createNextFile() error {
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
+	nextOpenedAt := time.Now()
+	timestamp := nextOpenedAt.Format("2006-01-02_15-04-05")
 	nextPath := filepath.Join(fw.baseDir, generateFileName(fw.baseFileName, fw.podName, timestamp))
 
 	file, err := openDirectIOSize(nextPath, fw.preallocateFileSize)
@@ -246,6 +253,7 @@ func (fw *SizeFileWriter) createNextFile() error {
 	fw.nextFile = file
 	fw.nextFd = 0
 	fw.nextFilePath = nextPath
+	fw.nextOpenedAt = nextOpenedAt
 
 	return nil
 }
@@ -290,6 +298,7 @@ func (fw *SizeFileWriter) swapFiles() error {
 	fw.file = fw.nextFile
 	fw.fd = fw.nextFd
 	fw.filePath = fw.nextFilePath
+	fw.openedAt = fw.nextOpenedAt
 	fw.fileOffset.Store(0)
 
 	fw.nextFile = nil
