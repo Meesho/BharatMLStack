@@ -66,7 +66,7 @@ We welcome various types of contributions:
 
 2. **Clone Your Fork**
    ```bash
-   git clone https://github.com/Meesho/BharatMLStack.git
+   git clone https://github.com/<your-username>/BharatMLStack.git
    cd BharatMLStack
    ```
 
@@ -120,12 +120,12 @@ We welcome various types of contributions:
 5. **Keep Your Branch Updated**
    ```bash
    git fetch upstream
-   git rebase upstream/main
+   git rebase upstream/develop
    ```
 
 6. **Push Your Changes**
    ```bash
-   git push origin feat/<service>-your-feature-name
+   git push origin feature/<service>-your-feature-name
    ```
 
 ## 📝 Contribution Guidelines
