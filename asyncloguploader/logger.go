@@ -445,18 +445,20 @@ func (l *Logger) flushAllAndRotate(pending []*Buffer, age time.Duration) []*Buff
 		l.flushBuffers(pending)
 	}
 
-	// 2. Partly filled active buffers: swap them out (the inactive side is empty now) and write them.
-	var active []*Buffer
+	// 2. Partly filled active buffers: swap them out (the inactive side is empty now) and write only the
+	// swapped-out buffer, as a normal size flush does. Never the active buffer: requests may already be
+	// writing into it, and flushing then resetting it would lose those records.
+	var swapped []*Buffer
 	for _, shard := range l.shardCollection.Shards() {
 		if shard.Offset() > headerOffset {
 			shard.trySwap()
 		}
-		for _, b := range shard.GetBuffersWithData() {
-			active = appendUnique(active, b)
+		if b := shard.GetInactiveBuffer(); b.HasData() {
+			swapped = appendUnique(swapped, b)
 		}
 	}
-	if len(active) > 0 {
-		l.flushBuffers(active)
+	if len(swapped) > 0 {
+		l.flushBuffers(swapped)
 	}
 
 	// 3. Close the file so the uploader picks it up.
