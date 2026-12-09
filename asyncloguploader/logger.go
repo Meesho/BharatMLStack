@@ -169,11 +169,21 @@ func (l *Logger) flushWorker() {
 	flushList := make([]*Buffer, 0, l.shardCollection.NumShards()*2) // *2 for both buffers
 	uniqueShards := make(map[uint32]bool)                            // Track unique shards for threshold
 
-	// Time-based rotation (Config.RotateInterval): runs here, on the only goroutine that writes the file.
+	// Age rotation (Config.RotateInterval): a timer closes a quiet logger's file once it is that old; busy
+	// loggers also hit the same limit in the file writer's size check. Runs here, on the only goroutine
+	// that writes the file. It fires rotateTimerLead early so buffered records still go to the old file.
 	var rotateTimer *time.Timer
 	var rotateC <-chan time.Time // nil (never fires) when RotateInterval is 0
+	rotateAge := l.config.RotateInterval - rotateTimerLead
+	nextRotate := func() time.Duration {
+		d := time.Until(l.fileWriter.OpenedAt().Add(rotateAge))
+		if d < time.Second {
+			d = time.Second // a failed rotation is retried every second rather than in a busy loop
+		}
+		return d
+	}
 	if l.config.RotateInterval > 0 {
-		rotateTimer = time.NewTimer(time.Until(nextBoundary(time.Now(), l.config.RotateInterval)))
+		rotateTimer = time.NewTimer(nextRotate())
 		defer rotateTimer.Stop()
 		rotateC = rotateTimer.C
 	}
@@ -181,12 +191,15 @@ func (l *Logger) flushWorker() {
 	for {
 		select {
 		case <-rotateC:
-			flushList = l.flushAllAndRotate(flushList, windowStart(time.Now(), l.config.RotateInterval))
-			uniqueShards = make(map[uint32]bool)
-			for _, b := range flushList {
-				uniqueShards[b.ShardID()] = true
+			// A size rotation since the timer was set opened a newer file: then just re-arm for it.
+			if time.Since(l.fileWriter.OpenedAt()) >= rotateAge {
+				flushList = l.flushAllAndRotate(flushList, rotateAge)
+				uniqueShards = make(map[uint32]bool)
+				for _, b := range flushList {
+					uniqueShards[b.ShardID()] = true
+				}
 			}
-			rotateTimer.Reset(time.Until(nextBoundary(time.Now(), l.config.RotateInterval)))
+			rotateTimer.Reset(nextRotate())
 
 		case buffer := <-l.flushChan:
 			// Deduplicate: Check if buffer already in list (by pointer)
@@ -385,10 +398,15 @@ func (l *Logger) Close() error {
 	return l.fileWriter.Close()
 }
 
+// rotateTimerLead is how much earlier than RotateInterval the timer closes a file, so the size check in
+// the file writer (which rotates at exactly RotateInterval, before a write) does not move the records the
+// timer is flushing into the next file.
+const rotateTimerLead = 2 * time.Second
+
 // flushAllAndRotate writes every buffer holding data, partly filled ones included, then rotates the file
-// if it was opened before boundary. It must run on the flushWorker goroutine. pending is the worker's
+// if it is at least age old. It must run on the flushWorker goroutine. pending is the worker's
 // not-yet-flushed list; the returned list holds buffers queued again while this ran.
-func (l *Logger) flushAllAndRotate(pending []*Buffer, boundary time.Time) []*Buffer {
+func (l *Logger) flushAllAndRotate(pending []*Buffer, age time.Duration) []*Buffer {
 	// 1. Everything already swapped out: queued buffers and inactive buffers still holding data.
 	pending = l.drainInto(pending, false)
 	for _, shard := range l.shardCollection.Shards() {
@@ -414,8 +432,9 @@ func (l *Logger) flushAllAndRotate(pending []*Buffer, boundary time.Time) []*Buf
 		l.flushBuffers(active)
 	}
 
-	// 3. Close the window's file so the uploader picks it up.
-	if err := l.fileWriter.RotateBefore(boundary); err != nil {
+	// 3. Close the file so the uploader picks it up.
+	if err := l.fileWriter.RotateIfOlderThan(age); err != nil {
+		metric.Incr(MetricFileWriterTimeRotationFailed, l.metricTags)
 		logger.Error().Err(err).Msgf("time-based rotation failed (event=%s)", l.eventName)
 	}
 

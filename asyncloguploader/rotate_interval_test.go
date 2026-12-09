@@ -25,25 +25,13 @@ func filesWithSuffix(t *testing.T, dir, suffix string) []string {
 	return out
 }
 
-func TestWindowBoundaries_LocalClock(t *testing.T) {
-	ist := time.FixedZone("IST", 5*3600+1800)
-	at := time.Date(2026, 11, 29, 1, 37, 39, 0, ist)
-	assert.Equal(t, time.Date(2026, 11, 29, 1, 0, 0, 0, ist), windowStart(at, time.Hour), "hours start on the local hour, not the UTC one")
-	assert.Equal(t, time.Date(2026, 11, 29, 2, 0, 0, 0, ist), nextBoundary(at, time.Hour))
-	assert.Equal(t, time.Date(2026, 11, 29, 1, 30, 0, 0, ist), windowStart(at, 15*time.Minute))
-	end := time.Date(2026, 11, 29, 23, 59, 59, 0, ist)
-	assert.Equal(t, time.Date(2026, 11, 30, 0, 0, 0, 0, ist), nextBoundary(end, time.Hour), "last hour rolls into the next day")
-	exact := time.Date(2026, 11, 29, 2, 0, 0, 0, ist)
-	assert.Equal(t, exact, windowStart(exact, time.Hour))
-}
-
 func TestConfig_RotateIntervalValidation(t *testing.T) {
-	for _, ok := range []time.Duration{0, time.Minute, 15 * time.Minute, time.Hour, 24 * time.Hour} {
+	for _, ok := range []time.Duration{0, time.Minute, 7 * time.Minute, time.Hour, 25 * time.Hour} {
 		c := DefaultConfig(filepath.Join(t.TempDir(), "e.log"))
 		c.RotateInterval = ok
 		assert.NoError(t, c.Validate(), ok.String())
 	}
-	for _, bad := range []time.Duration{-time.Second, 30 * time.Second, 7 * time.Minute, 25 * time.Hour} {
+	for _, bad := range []time.Duration{-time.Second, 30 * time.Second} {
 		c := DefaultConfig(filepath.Join(t.TempDir(), "e.log"))
 		c.RotateInterval = bad
 		err := c.Validate()
@@ -52,72 +40,151 @@ func TestConfig_RotateIntervalValidation(t *testing.T) {
 	}
 }
 
-func TestSizeFileWriter_RotateBefore(t *testing.T) {
-	newWriter := func(t *testing.T) (*SizeFileWriter, string) {
-		dir := t.TempDir()
-		c := DefaultConfig(filepath.Join(dir, "event.log"))
-		c.MaxFileSize = 0 // size rotation off: only time rotation acts
-		w, err := NewSizeFileWriter(c, nil)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = w.Close() })
-		return w, dir
-	}
+func newAgeWriter(t *testing.T, maxFileSize int64) (*SizeFileWriter, string) {
+	t.Helper()
+	dir := t.TempDir()
+	c := DefaultConfig(filepath.Join(dir, "event.log"))
+	c.MaxFileSize = maxFileSize
+	c.RotateInterval = time.Hour
+	w, err := NewSizeFileWriter(c, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	return w, dir
+}
 
-	t.Run("file with data is closed as .log and a new file opened", func(t *testing.T) {
-		w, dir := newWriter(t)
-		_, err := w.WriteVectored([][]byte{[]byte("window-one")})
+// File names have one-second resolution: wait so a new file never shares the current file's name.
+func nextSecond() { time.Sleep(1100 * time.Millisecond) }
+
+func TestSizeFileWriter_RotateIfOlderThan(t *testing.T) {
+	t.Run("old file with data is closed as .log and a new file opened", func(t *testing.T) {
+		w, dir := newAgeWriter(t, 0)
+		_, err := w.WriteVectored([][]byte{[]byte("hour-one")})
 		require.NoError(t, err)
 		first := w.filePath
-		time.Sleep(1100 * time.Millisecond) // file names have one-second resolution
+		nextSecond()
+		w.openedAt = time.Now().Add(-time.Hour)
 
-		require.NoError(t, w.RotateBefore(time.Now()))
+		require.NoError(t, w.RotateIfOlderThan(time.Hour))
 		logs := filesWithSuffix(t, dir, ".log")
 		require.Len(t, logs, 1)
 		assert.Equal(t, strings.TrimSuffix(first, ".tmp"), logs[0])
 		got, _ := os.ReadFile(logs[0])
-		assert.True(t, bytes.HasPrefix(got, []byte("window-one")))
+		assert.True(t, bytes.HasPrefix(got, []byte("hour-one")))
 		assert.NotEqual(t, first, w.filePath)
 		assert.Equal(t, int64(0), w.fileOffset.Load())
+		assert.WithinDuration(t, time.Now(), w.OpenedAt(), 2*time.Second, "the new file's age starts now")
 	})
 
-	t.Run("empty file is deleted, not uploaded", func(t *testing.T) {
-		w, dir := newWriter(t)
+	t.Run("old empty file is deleted, not uploaded", func(t *testing.T) {
+		w, dir := newAgeWriter(t, 0)
 		first := w.filePath
-		time.Sleep(1100 * time.Millisecond)
+		nextSecond()
+		w.openedAt = time.Now().Add(-2 * time.Hour)
 
-		require.NoError(t, w.RotateBefore(time.Now()))
+		require.NoError(t, w.RotateIfOlderThan(time.Hour))
 		assert.Empty(t, filesWithSuffix(t, dir, ".log"))
 		_, err := os.Stat(first)
 		assert.True(t, os.IsNotExist(err), "the empty file is removed")
 		assert.Len(t, filesWithSuffix(t, dir, ".log.tmp"), 1, "a new file is open")
 	})
 
-	t.Run("file opened after the boundary is left alone", func(t *testing.T) {
-		w, dir := newWriter(t)
+	t.Run("younger file is left alone", func(t *testing.T) {
+		w, dir := newAgeWriter(t, 0)
 		_, err := w.WriteVectored([][]byte{[]byte("x")})
 		require.NoError(t, err)
-		require.NoError(t, w.RotateBefore(time.Now().Add(-time.Hour)))
+		w.openedAt = time.Now().Add(-59 * time.Minute)
+		require.NoError(t, w.RotateIfOlderThan(time.Hour))
 		assert.Empty(t, filesWithSuffix(t, dir, ".log"))
 	})
 
-	t.Run("next file pre-created before the boundary is replaced", func(t *testing.T) {
-		w, dir := newWriter(t)
+	t.Run("next file pre-created long before is replaced", func(t *testing.T) {
+		w, dir := newAgeWriter(t, 0)
 		_, err := w.WriteVectored([][]byte{[]byte("y")})
 		require.NoError(t, err)
-		time.Sleep(1100 * time.Millisecond)    // distinct name from the current file
-		require.NoError(t, w.createNextFile()) // as the 90% proactive path does
+		nextSecond()
+		require.NoError(t, w.createNextFile()) // as the 90% size path does
 		staleNext := w.nextFilePath
-		time.Sleep(1100 * time.Millisecond)
+		nextSecond()
+		w.openedAt = time.Now().Add(-time.Hour)
+		w.nextOpenedAt = time.Now().Add(-50 * time.Minute) // made by the 90% rule 50 minutes ago
 
-		require.NoError(t, w.RotateBefore(time.Now()))
+		require.NoError(t, w.RotateIfOlderThan(time.Hour))
 		_, err = os.Stat(staleNext)
-		assert.True(t, os.IsNotExist(err), "a next file named for the old window is dropped")
+		assert.True(t, os.IsNotExist(err), "a next file carrying an old time is dropped")
 		assert.NotEqual(t, staleNext, w.filePath)
 		assert.Len(t, filesWithSuffix(t, dir, ".log"), 1)
 	})
+
+	t.Run("next file pre-created just before is used", func(t *testing.T) {
+		w, _ := newAgeWriter(t, 0)
+		_, err := w.WriteVectored([][]byte{[]byte("z")})
+		require.NoError(t, err)
+		nextSecond()
+		require.NoError(t, w.createNextFile())
+		freshNext := w.nextFilePath
+		w.openedAt = time.Now().Add(-time.Hour)
+
+		require.NoError(t, w.RotateIfOlderThan(time.Hour))
+		assert.Equal(t, freshNext, w.filePath, "the swap reuses the pre-created file")
+	})
 }
 
-// Records smaller than a shard never trigger a size flush; the window rotation must still write them out.
+// The size check before every write also enforces the age limit: 128 MB or one hour, whichever first.
+func TestSizeFileWriter_WriteRotatesOldFile(t *testing.T) {
+	w, dir := newAgeWriter(t, 128<<20)
+	_, err := w.WriteVectored([][]byte{[]byte("old-hour")})
+	require.NoError(t, err)
+	nextSecond()
+	w.openedAt = time.Now().Add(-61 * time.Minute)
+
+	_, err = w.WriteVectored([][]byte{[]byte("new-hour")})
+	require.NoError(t, err)
+	logs := filesWithSuffix(t, dir, ".log")
+	require.Len(t, logs, 1, "the hour-old file is closed before the write, though far below 128 MB")
+	got, _ := os.ReadFile(logs[0])
+	assert.True(t, bytes.HasPrefix(got, []byte("old-hour")))
+	assert.False(t, bytes.Contains(got, []byte("new-hour")), "the new write goes to the new file")
+	tmp := filesWithSuffix(t, dir, ".log.tmp")
+	require.Len(t, tmp, 1)
+	got, _ = os.ReadFile(tmp[0])
+	assert.True(t, bytes.HasPrefix(got, []byte("new-hour")))
+}
+
+// In the last nextFileLead before the age limit the next file is pre-created, like the 90% size rule.
+func TestSizeFileWriter_PreCreatesNextFileBeforeAgeLimit(t *testing.T) {
+	w, _ := newAgeWriter(t, 128<<20)
+	w.openedAt = time.Now().Add(-30 * time.Minute)
+	_, err := w.WriteVectored([][]byte{[]byte("a")})
+	require.NoError(t, err)
+	assert.Nil(t, w.nextFile, "nothing pre-created half way through the hour")
+
+	nextSecond()
+	w.openedAt = time.Now().Add(-time.Hour + 5*time.Second)
+	_, err = w.WriteVectored([][]byte{[]byte("b")})
+	require.NoError(t, err)
+	assert.NotNil(t, w.nextFile, "next file is ready 5s before the hour is up")
+	assert.Empty(t, filesWithSuffix(t, w.baseDir, ".log"), "the file itself is not closed yet")
+}
+
+// A failed age rotation must not fail the write: the record stays in the current file.
+func TestSizeFileWriter_AgeRotationFailureKeepsWriting(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	w, dir := newAgeWriter(t, 128<<20)
+	nextSecond()
+	w.openedAt = time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chmod(dir, 0o500)) // no new files can be created
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	_, err := w.WriteVectored([][]byte{[]byte("kept")})
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(dir, 0o700))
+	got, _ := os.ReadFile(w.filePath)
+	assert.True(t, bytes.HasPrefix(got, []byte("kept")))
+}
+
+// Records smaller than a shard never trigger a size flush; the age rotation must still write them out.
 func TestLogger_FlushAllAndRotate_WritesPartlyFilledBuffers(t *testing.T) {
 	dir := t.TempDir()
 	c := DefaultConfig(filepath.Join(dir, "event.log"))
@@ -131,16 +198,16 @@ func TestLogger_FlushAllAndRotate_WritesPartlyFilledBuffers(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		l.LogBytes(marker)
 	}
-	assert.Empty(t, filesWithSuffix(t, dir, ".log"), "nothing reaches disk before the window ends")
-	time.Sleep(1100 * time.Millisecond)
+	assert.Empty(t, filesWithSuffix(t, dir, ".log"), "nothing reaches disk before the file is due")
+	nextSecond()
 
-	pending := l.flushAllAndRotate(nil, time.Now())
+	pending := l.flushAllAndRotate(nil, time.Second)
 	assert.Empty(t, pending)
 	logs := filesWithSuffix(t, dir, ".log")
-	require.Len(t, logs, 1, "the window's file is closed for upload")
+	require.Len(t, logs, 1, "the due file is closed for upload")
 	got, err := os.ReadFile(logs[0])
 	require.NoError(t, err)
-	assert.Equal(t, 20, bytes.Count(got, marker), "every record of the window is in its file")
+	assert.Equal(t, 20, bytes.Count(got, marker), "every buffered record is in the closed file")
 
 	// Records after the rotation go to the new file.
 	l.LogBytes(marker)

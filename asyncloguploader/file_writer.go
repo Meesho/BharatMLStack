@@ -17,9 +17,12 @@ type FileWriter interface {
 	// GetLastPwritevDuration returns the duration of the last Pwritev syscall in nanoseconds
 	GetLastPwritevDuration() time.Duration
 
-	// RotateBefore closes the current file if it was opened before boundary, so it is renamed to .log
-	// and uploaded; an empty one is deleted instead. Callers must not write concurrently.
-	RotateBefore(boundary time.Time) error
+	// RotateIfOlderThan closes the current file if it was opened at least age ago, so it is renamed to
+	// .log and uploaded; an empty one is deleted instead. Callers must not write concurrently.
+	RotateIfOlderThan(age time.Duration) error
+
+	// OpenedAt returns when the current file was opened (its name carries this time).
+	OpenedAt() time.Time
 
 	// Close closes the file writer and releases resources
 	Close() error
@@ -45,29 +48,42 @@ func generateFileName(baseName, podName, timestamp string) string {
 	return fmt.Sprintf("%s_%s.log.tmp", baseName, timestamp)
 }
 
-// windowStart is the start of the wall-clock window of length d containing t, counted from local
-// midnight in t's location (so time.Hour windows start on the hour in that zone, e.g. IST).
-func windowStart(t time.Time, d time.Duration) time.Time {
-	midnight := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
-	return midnight.Add(t.Sub(midnight) / d * d)
-}
+// nextFileLead is how long before a file is due for age rotation the next file is pre-created, so the
+// swap does not wait on file creation and fallocate (the time counterpart of the 90% size rule).
+const nextFileLead = 10 * time.Second
 
-// nextBoundary is the end of the window containing t.
-func nextBoundary(t time.Time, d time.Duration) time.Time {
-	return windowStart(t, d).Add(d)
-}
-
-// RotateBefore implements FileWriter for both the Linux (Direct I/O) and the fallback writer.
-func (fw *SizeFileWriter) RotateBefore(boundary time.Time) error {
+// OpenedAt implements FileWriter.
+func (fw *SizeFileWriter) OpenedAt() time.Time {
 	fw.rotationMu.Lock()
 	defer fw.rotationMu.Unlock()
+	return fw.openedAt
+}
 
-	if fw.file == nil {
-		return nil
+// RotateIfOlderThan implements FileWriter for both the Linux (Direct I/O) and the fallback writer.
+func (fw *SizeFileWriter) RotateIfOlderThan(age time.Duration) error {
+	fw.rotationMu.Lock()
+	defer fw.rotationMu.Unlock()
+	_, err := fw.rotateAgedLocked(time.Now(), age)
+	return err
+}
+
+// rotateAgedLocked closes the current file if it was opened at least age before now, and in the last
+// nextFileLead before that pre-creates the next file. It reports whether it rotated. The caller holds
+// rotationMu.
+func (fw *SizeFileWriter) rotateAgedLocked(now time.Time, age time.Duration) (bool, error) {
+	if fw.file == nil || age <= 0 {
+		return false, nil
+	}
+	due := fw.openedAt.Add(age)
+	if now.Before(due) {
+		if fw.nextFile == nil && !now.Before(due.Add(-nextFileLead)) {
+			_ = fw.createNextFile() // best effort, like the 90% size path: retried on the next check
+		}
+		return false, nil
 	}
 
-	// A next file pre-created before the boundary carries the old window's timestamp: drop it.
-	if fw.nextFile != nil && fw.nextOpenedAt.Before(boundary) {
+	// A next file pre-created long before (by the 90% size path) carries an old time in its name: drop it.
+	if fw.nextFile != nil && fw.nextOpenedAt.Before(due.Add(-nextFileLead)) {
 		_ = fw.nextFile.Close()
 		if fw.nextFilePath != fw.filePath { // same-second names collide; never delete the live file
 			_ = os.Remove(fw.nextFilePath)
@@ -75,30 +91,26 @@ func (fw *SizeFileWriter) RotateBefore(boundary time.Time) error {
 		fw.nextFile, fw.nextFd, fw.nextFilePath = nil, 0, ""
 	}
 
-	if !fw.openedAt.Before(boundary) {
-		return nil
-	}
-
 	if fw.nextFile == nil {
 		if err := fw.createNextFile(); err != nil {
-			return fmt.Errorf("failed to create next file: %w", err)
+			return false, fmt.Errorf("failed to create next file: %w", err)
 		}
 	}
 
 	if fw.fileOffset.Load() > 0 {
 		if err := fw.swapFiles(); err != nil {
-			return fmt.Errorf("failed to swap files: %w", err)
+			return false, fmt.Errorf("failed to swap files: %w", err)
 		}
 		metric.Incr(MetricFileWriterTimeRotation, fw.metricTags)
-		return nil
+		return true, nil
 	}
 
-	// Nothing was written in the window: delete the empty file rather than upload it.
+	// Nothing was written to the file: delete it rather than upload it.
 	emptyPath := fw.filePath
 	_ = fw.file.Close()
 	_ = os.Remove(emptyPath)
 	fw.file, fw.fd, fw.filePath, fw.openedAt = fw.nextFile, fw.nextFd, fw.nextFilePath, fw.nextOpenedAt
 	fw.fileOffset.Store(0)
 	fw.nextFile, fw.nextFd, fw.nextFilePath = nil, 0, ""
-	return nil
+	return true, nil
 }

@@ -23,13 +23,14 @@ type SizeFileWriter struct {
 	filePath    string
 	fileOffset  atomic.Int64
 	maxFileSize int64
+	maxFileAge  time.Duration // Close a file this long after it was opened (0 = disabled)
 
 	// Next file (for rotation)
 	nextFile     *os.File
 	nextFd       int
 	nextFilePath string
 
-	// When each file was opened (its name carries this timestamp); used by RotateBefore
+	// When each file was opened (its name carries this timestamp); used for age rotation
 	openedAt     time.Time
 	nextOpenedAt time.Time
 
@@ -79,6 +80,7 @@ func NewSizeFileWriter(config Config, metricTags []string) (*SizeFileWriter, err
 		filePath:            initialPath,
 		openedAt:            openedAt,
 		maxFileSize:         config.MaxFileSize,
+		maxFileAge:          config.RotateInterval,
 		baseDir:             baseDir,
 		baseFileName:        baseFileName,
 		podName:             podName,
@@ -206,13 +208,28 @@ func (fw *SizeFileWriter) Close() error {
 
 // rotateIfNeeded checks if rotation is needed
 func (fw *SizeFileWriter) rotateIfNeeded() error {
+	// Rotation is off only when both the size and the age limit are off
+	if fw.maxFileSize <= 0 && fw.maxFileAge <= 0 {
+		return nil
+	}
+
+	// Acquire rotation mutex once (prevents concurrent rotations and ensures atomic checks)
+	fw.rotationMu.Lock()
+	defer fw.rotationMu.Unlock()
+
+	// Age limit: close the file once it is maxFileAge old (and pre-create the next one shortly before).
+	// A failed age rotation must not fail the write: keep writing to this file and retry on the next check.
+	if rotated, err := fw.rotateAgedLocked(time.Now(), fw.maxFileAge); err != nil {
+		metric.Incr(MetricFileWriterTimeRotationFailed, fw.metricTags)
+		logger.Error().Err(err).Msgf("age rotation failed, still writing to %s", fw.filePath)
+	} else if rotated {
+		return nil
+	}
 	if fw.maxFileSize <= 0 {
 		return nil
 	}
 
-	fw.rotationMu.Lock()
-	defer fw.rotationMu.Unlock()
-
+	// Get current offset (after acquiring lock to ensure consistency)
 	currentOffset := fw.fileOffset.Load()
 
 	if currentOffset >= fw.maxFileSize {

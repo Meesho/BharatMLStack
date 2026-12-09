@@ -141,7 +141,7 @@ type Config struct {
     LogFilePath         string        // Base log file path (required)
     MaxFileSize         int64         // Max file size before rotation (0 = disabled)
     PreallocateFileSize int64         // Preallocation size (0 = disabled)
-    RotateInterval      time.Duration // Close the file on every wall-clock boundary, e.g. time.Hour (0 = disabled)
+    RotateInterval      time.Duration // Max file age: close a file this long after it opened, e.g. time.Hour (0 = disabled)
     FlushInterval       time.Duration // Periodic flush interval (default: 10s)
     FlushTimeout        time.Duration // Write completion timeout (default: 10ms)
     GCSUploadConfig     *GCSUploadConfig // Optional: GCS upload config (scans log dir)
@@ -216,12 +216,17 @@ The flush threshold is fixed at 25% of shards. When 25% of shards are ready, a b
 #### Time-based rotation
 
 Size alone never closes a file on a quiet logger, and records smaller than a shard stay in memory until
-the shard fills. With `RotateInterval` set (for example `time.Hour`), at every wall-clock boundary
-(local time, counted from midnight, so `time.Hour` means on the hour in the process time zone) the
-logger writes out every buffer holding data, partly filled ones included, and closes the current file
-whatever its size. Each file then holds one window, its name carries the window's hour, and it is
-uploaded about one `ScanInterval` after the window ends. A file with nothing written in the window is
-deleted instead of uploaded. Size-based rotation (`MaxFileSize`) keeps working inside a window.
+the shard fills. With `RotateInterval` set (for example `time.Hour`), a file is closed and uploaded once
+it is that old, even if it has not reached `MaxFileSize`: **whichever of the size or the age limit comes
+first**. Two paths enforce it:
+
+- The size check before every write also checks the file's age, and pre-creates the next file in the
+  last 10s before the limit, like the 90% rule does for size, so the swap does not wait on file creation.
+- A timer closes the file of a quiet logger that is not writing. It writes out every buffer holding data,
+  partly filled ones included, first, and fires 2s before the limit so those records stay in the old file.
+
+A file with nothing written to it is deleted instead of uploaded. Files are not aligned to clock hours: a
+file opened at 10:20 is closed by 11:20.
 
 ## File Format
 
