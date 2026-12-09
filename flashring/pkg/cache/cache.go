@@ -73,6 +73,14 @@ type Config struct {
 	// weight change only shows in the hit rate once the ring has wrapped.
 	GridSearchEnabled bool
 
+	// DisableSQPoll turns off io_uring submission-queue polling on the read
+	// ring. With polling on (the default) a kernel thread spins on the queue
+	// and uses a full core for as long as reads arrive less than 2s apart,
+	// whatever the read rate. With it off, each read batch costs one
+	// io_uring_enter instead. Set it when the reader is well below the read
+	// rate at which the saved syscalls are worth that core.
+	DisableSQPoll bool
+
 	// FreqBands holds three upper bounds in [cold, warm, hot] order.
 	// RecencyBands holds three upper bounds in [hot, warm, cold] order
 	// (reversed because lower last-access timestamps mean more recent).
@@ -243,7 +251,7 @@ func NewWrapCache(config Config, mountPoint string) (*WrapCache, error) {
 		MaxInflight: 512,
 		QueueSize:   2048,
 		Window:      0,
-		SQPoll:      true,
+		SQPoll:      !config.DisableSQPoll,
 	}, 1)
 	if err != nil {
 		log.Panic().Err(err).Msg("Failed to create batched io_uring reader")

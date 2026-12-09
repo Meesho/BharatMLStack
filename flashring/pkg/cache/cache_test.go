@@ -73,20 +73,27 @@ func fillCache(t *testing.T, wc *WrapCache) {
 	}
 }
 
-// waitForOrSkip polls cond every 10ms until it returns true or the timeout
-// elapses; on timeout the test is skipped (not failed) because most async
-// flush/rewrite observables in this suite are best-effort under the
-// loopback ext4 mount.
-func waitForOrSkip(t *testing.T, timeout time.Duration, msg string, cond func() bool) {
-	t.Helper()
+// waitFor polls cond every 10ms until it returns true or the timeout elapses,
+// and reports whether cond held.
+func waitFor(timeout time.Duration, cond func() bool) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
-			return
+			return true
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Skipf("waitForOrSkip timeout: %s", msg)
+	return false
+}
+
+// waitForOrSkip is waitFor that skips (not fails) the test on timeout, because
+// most async flush/rewrite observables in this suite are best-effort under the
+// loopback ext4 mount.
+func waitForOrSkip(t *testing.T, timeout time.Duration, msg string, cond func() bool) {
+	t.Helper()
+	if !waitFor(timeout, cond) {
+		t.Skipf("waitForOrSkip timeout: %s", msg)
+	}
 }
 
 // --- Config.validate() error sentinels ----------------------------------
@@ -1246,5 +1253,74 @@ func TestWrapCache_GridSearchDisabled_NoFeeder(t *testing.T) {
 	wc.MGet([]string{"absent"})
 	if gets := wc.gets.Load(); gets != 0 {
 		t.Fatalf("gets = %d, want 0: counters must stay untouched with the search off", gets)
+	}
+}
+
+// sqpollThreads returns the ids of this process's io_uring SQ-polling kernel
+// threads, which the kernel names "iou-sqp-<pid>".
+func sqpollThreads(t *testing.T) map[string]bool {
+	t.Helper()
+	comms, err := filepath.Glob("/proc/self/task/*/comm")
+	if err != nil {
+		t.Fatalf("list threads: %v", err)
+	}
+	tids := map[string]bool{}
+	for _, c := range comms {
+		if name, err := os.ReadFile(c); err == nil && strings.HasPrefix(string(name), "iou-sqp") {
+			tids[filepath.Base(filepath.Dir(c))] = true
+		}
+	}
+	return tids
+}
+
+func TestNewWrapCache_DisableSQPoll(t *testing.T) {
+	tests := []struct {
+		name    string
+		disable bool
+	}{
+		{name: "polling is on by default", disable: false},
+		{name: "DisableSQPoll starts no polling thread", disable: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := sqpollThreads(t)
+			cfg := validConfig()
+			cfg.DisableSQPoll = tt.disable
+			wc, err := NewWrapCache(cfg, mountfs.New(t))
+			if err != nil {
+				t.Fatalf("NewWrapCache: %v", err)
+			}
+			t.Cleanup(func() { _ = wc.Close() })
+
+			started := false
+			for tid := range sqpollThreads(t) {
+				if !before[tid] {
+					started = true
+				}
+			}
+			if tt.disable && started {
+				t.Fatal("a polling thread started with DisableSQPoll set")
+			}
+			if !tt.disable && !started {
+				t.Skip("SQPOLL is unavailable here: the reader fell back to plain submits")
+			}
+
+			// Reads from disk must work on either submit path.
+			if err := wc.Put("disk-key", []byte("disk-payload"), testTTL); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			fillCache(t, wc) // rotates the memtable, so "disk-key" is read from the file
+			var results []MGetResult
+			// Fails rather than skips: a broken submit path must not pass silently.
+			if !waitFor(2*time.Second, func() bool {
+				results = wc.MGet([]string{"disk-key"})
+				return len(results) == 1 && results[0].Found
+			}) {
+				t.Fatal("disk-key not readable from disk after flush")
+			}
+			if string(results[0].Value) != "disk-payload" {
+				t.Errorf("disk-key value = %q, want disk-payload", results[0].Value)
+			}
+		})
 	}
 }
