@@ -166,22 +166,63 @@ func TestSizeFileWriter_PreCreatesNextFileBeforeAgeLimit(t *testing.T) {
 	assert.Empty(t, filesWithSuffix(t, w.baseDir, ".log"), "the file itself is not closed yet")
 }
 
-// A failed age rotation must not fail the write: the record stays in the current file.
-func TestSizeFileWriter_AgeRotationFailureKeepsWriting(t *testing.T) {
+// A failed age rotation fails the write, exactly like a failed 128 MB rotation (prod behaviour).
+func TestSizeFileWriter_AgeRotationFailureFailsWriteLikeSizeRotation(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
-	w, dir := newAgeWriter(t, 128<<20)
-	nextSecond()
-	w.openedAt = time.Now().Add(-2 * time.Hour)
-	require.NoError(t, os.Chmod(dir, 0o500)) // no new files can be created
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	for _, tc := range []struct {
+		name    string
+		maxSize int64
+		prepare func(w *SizeFileWriter)
+	}{
+		{"age limit", 128 << 20, func(w *SizeFileWriter) { w.openedAt = time.Now().Add(-2 * time.Hour) }},
+		{"size limit (existing behaviour)", 4, func(w *SizeFileWriter) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, dir := newAgeWriter(t, tc.maxSize)
+			_, err := w.WriteVectored([][]byte{[]byte("first")})
+			require.NoError(t, err)
+			nextSecond()
+			tc.prepare(w)
+			require.NoError(t, os.Chmod(dir, 0o500)) // no new files can be created
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 
-	_, err := w.WriteVectored([][]byte{[]byte("kept")})
-	require.NoError(t, err)
-	require.NoError(t, os.Chmod(dir, 0o700))
-	got, _ := os.ReadFile(w.filePath)
-	assert.True(t, bytes.HasPrefix(got, []byte("kept")))
+			_, err = w.WriteVectored([][]byte{[]byte("second")})
+			require.Error(t, err, "the write fails when the next file cannot be created")
+			require.NoError(t, os.Chmod(dir, 0o700))
+			got, _ := os.ReadFile(w.filePath)
+			assert.False(t, bytes.Contains(got, []byte("second")))
+		})
+	}
+}
+
+func TestSizeFileWriter_PrepareNext(t *testing.T) {
+	w, dir := newAgeWriter(t, 0)
+	nextSecond()
+	require.NoError(t, w.PrepareNext())
+	require.NotNil(t, w.nextFile)
+	first := w.nextFilePath
+	require.NoError(t, w.PrepareNext())
+	assert.Equal(t, first, w.nextFilePath, "an existing next file is kept")
+
+	if os.Geteuid() == 0 {
+		return
+	}
+	w2, dir2 := newAgeWriter(t, 0)
+	_ = dir
+	nextSecond()
+	require.NoError(t, os.Chmod(dir2, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir2, 0o700) })
+	assert.Error(t, w2.PrepareNext(), "reports when the next file cannot be created")
+	assert.Nil(t, w2.nextFile)
+}
+
+func TestRotateRetryBackoff(t *testing.T) {
+	assert.Equal(t, 30*time.Second, rotateRetryBackoff(0))
+	assert.Equal(t, time.Minute, rotateRetryBackoff(1))
+	assert.Equal(t, 5*time.Minute, rotateRetryBackoff(2))
+	assert.Equal(t, 5*time.Minute, rotateRetryBackoff(10))
 }
 
 // Records smaller than a shard never trigger a size flush; the age rotation must still write them out.

@@ -175,10 +175,11 @@ func (l *Logger) flushWorker() {
 	var rotateTimer *time.Timer
 	var rotateC <-chan time.Time // nil (never fires) when RotateInterval is 0
 	rotateAge := l.config.RotateInterval - rotateTimerLead
+	rotateFailures := 0 // consecutive times the next file could not be created
 	nextRotate := func() time.Duration {
 		d := time.Until(l.fileWriter.OpenedAt().Add(rotateAge))
 		if d < time.Second {
-			d = time.Second // a failed rotation is retried every second rather than in a busy loop
+			d = time.Second // never a busy loop, even if the file is already past its age
 		}
 		return d
 	}
@@ -192,12 +193,25 @@ func (l *Logger) flushWorker() {
 		select {
 		case <-rotateC:
 			// A size rotation since the timer was set opened a newer file: then just re-arm for it.
-			if time.Since(l.fileWriter.OpenedAt()) >= rotateAge {
-				flushList = l.flushAllAndRotate(flushList, rotateAge)
-				uniqueShards = make(map[uint32]bool)
-				for _, b := range flushList {
-					uniqueShards[b.ShardID()] = true
-				}
+			if time.Since(l.fileWriter.OpenedAt()) < rotateAge {
+				rotateTimer.Reset(nextRotate())
+				break
+			}
+			// Check the next file can be created before flushing anything: if it cannot, flushing
+			// partly filled buffers would only pad the old file. Retry with backoff instead.
+			if err := l.fileWriter.PrepareNext(); err != nil {
+				metric.Incr(MetricFileWriterTimeRotationFailed, l.metricTags)
+				wait := rotateRetryBackoff(rotateFailures)
+				rotateFailures++
+				logger.Error().Err(err).Msgf("age rotation: cannot create the next file, retrying in %s (event=%s)", wait, l.eventName)
+				rotateTimer.Reset(wait)
+				break
+			}
+			rotateFailures = 0
+			flushList = l.flushAllAndRotate(flushList, rotateAge)
+			uniqueShards = make(map[uint32]bool)
+			for _, b := range flushList {
+				uniqueShards[b.ShardID()] = true
 			}
 			rotateTimer.Reset(nextRotate())
 
@@ -402,6 +416,19 @@ func (l *Logger) Close() error {
 // the file writer (which rotates at exactly RotateInterval, before a write) does not move the records the
 // timer is flushing into the next file.
 const rotateTimerLead = 2 * time.Second
+
+// rotateRetryBackoff is how long the age timer waits before retrying after the next file could not be
+// created: 30s, then 1m, then every 5m.
+func rotateRetryBackoff(failures int) time.Duration {
+	switch failures {
+	case 0:
+		return 30 * time.Second
+	case 1:
+		return time.Minute
+	default:
+		return 5 * time.Minute
+	}
+}
 
 // flushAllAndRotate writes every buffer holding data, partly filled ones included, then rotates the file
 // if it is at least age old. It must run on the flushWorker goroutine. pending is the worker's

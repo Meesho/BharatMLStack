@@ -218,10 +218,10 @@ func (fw *SizeFileWriter) rotateIfNeeded() error {
 	defer fw.rotationMu.Unlock()
 
 	// Age limit: close the file once it is maxFileAge old (and pre-create the next one shortly before).
-	// A failed age rotation must not fail the write: keep writing to this file and retry on the next check.
+	// A failed age rotation fails the write, exactly like a failed size rotation below.
 	if rotated, err := fw.rotateAgedLocked(time.Now(), fw.maxFileAge); err != nil {
 		metric.Incr(MetricFileWriterTimeRotationFailed, fw.metricTags)
-		logger.Error().Err(err).Msgf("age rotation failed, still writing to %s", fw.filePath)
+		return err
 	} else if rotated {
 		return nil
 	}
