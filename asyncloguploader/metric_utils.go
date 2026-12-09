@@ -28,6 +28,9 @@ const (
 	MetricUploadFileFailed           = "uploadFileFailed"
 	MetricUploadFileDuration         = "uploadFileDuration"
 	MetricUploadBytes                = "uploadBytes"
+	MetricUploadZstdBytes            = "uploadZstdBytes"
+	MetricUploadZstdFailed           = "uploadZstdFailed"
+	MetricZstdCompressDuration       = "zstdCompressDuration"
 	MetricFileRenameFailed           = "fileRenameFailed"
 
 	// SSD lifecycle metrics
