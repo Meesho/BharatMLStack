@@ -141,6 +141,7 @@ type Config struct {
     LogFilePath         string        // Base log file path (required)
     MaxFileSize         int64         // Max file size before rotation (0 = disabled)
     PreallocateFileSize int64         // Preallocation size (0 = disabled)
+    RotateInterval      time.Duration // Close the file on every wall-clock boundary, e.g. time.Hour (0 = disabled)
     FlushInterval       time.Duration // Periodic flush interval (default: 10s)
     FlushTimeout        time.Duration // Write completion timeout (default: 10ms)
     GCSUploadConfig     *GCSUploadConfig // Optional: GCS upload config (scans log dir)
@@ -211,6 +212,16 @@ The flush threshold is fixed at 25% of shards. When 25% of shards are ready, a b
 - **Small files (100MB)**: More frequent uploads, easier processing
 - **Medium files (500MB)**: Balanced (recommended)
 - **Large files (1GB+)**: Less frequent uploads, longer processing time
+
+#### Time-based rotation
+
+Size alone never closes a file on a quiet logger, and records smaller than a shard stay in memory until
+the shard fills. With `RotateInterval` set (for example `time.Hour`), at every wall-clock boundary
+(local time, counted from midnight, so `time.Hour` means on the hour in the process time zone) the
+logger writes out every buffer holding data, partly filled ones included, and closes the current file
+whatever its size. Each file then holds one window, its name carries the window's hour, and it is
+uploaded about one `ScanInterval` after the window ends. A file with nothing written in the window is
+deleted instead of uploaded. Size-based rotation (`MaxFileSize`) keeps working inside a window.
 
 ## File Format
 

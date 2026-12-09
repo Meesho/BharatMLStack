@@ -16,6 +16,12 @@ type Config struct {
 	MaxFileSize         int64  // Maximum file size before rotation (0 = disabled)
 	PreallocateFileSize int64  // Size to preallocate using fallocate (0 = disabled)
 
+	// RotateInterval closes the current file at every wall-clock boundary of this length (local time,
+	// counted from midnight; time.Hour = on the hour), whatever its size. Partly filled buffers are
+	// written out first, so each file holds one window and is uploaded about one scan interval after the
+	// window ends. 0 = disabled (size-based rotation only). Must be at least a minute and divide 24h.
+	RotateInterval time.Duration
+
 	// Flush timing
 	FlushInterval time.Duration // Periodic flush trigger (default: 10s)
 	FlushTimeout  time.Duration // Wait for write completion before flush (default: 10ms)
@@ -126,6 +132,10 @@ func (c *Config) Validate() error {
 
 	if c.FlushTimeout <= 0 {
 		c.FlushTimeout = 10 * time.Millisecond
+	}
+
+	if c.RotateInterval < 0 || (c.RotateInterval > 0 && (c.RotateInterval < time.Minute || (24*time.Hour)%c.RotateInterval != 0)) {
+		return fmt.Errorf("RotateInterval must be 0 or at least 1m and divide 24h evenly, got %s", c.RotateInterval)
 	}
 
 	// Validate GCS config if provided
