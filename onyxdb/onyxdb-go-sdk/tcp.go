@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -24,10 +25,16 @@ const (
 	keySize        = 12
 )
 
+// readBufSize is each connection's read buffer. A response is a run of 1, 2
+// and 4 byte fields between the values; read unbuffered, each one is a read
+// syscall.
+const readBufSize = 16 << 10
+
 // Conn is a single TCP connection to a OnyxDB read server.
 type Conn struct {
 	conn     net.Conn
-	lastUsed time.Time // tracked for idle eviction
+	br       *bufio.Reader // see reader
+	lastUsed time.Time     // tracked for idle eviction
 
 	// pending is the unread rest of a response whose request timed out after
 	// it was fully written; broken means the stream is in an unknown state.
@@ -80,6 +87,16 @@ func dialContext(ctx context.Context, addr string, dialTimeout, keepaliveInterva
 
 func (c *Conn) touch() { c.lastUsed = time.Now() }
 
+// reader is the buffered side of conn, made on first use. It lives as long as
+// the connection: a response cut short by a deadline is finished by drain from
+// the bytes already buffered.
+func (c *Conn) reader() *bufio.Reader {
+	if c.br == nil {
+		c.br = bufio.NewReaderSize(c.conn, readBufSize)
+	}
+	return c.br
+}
+
 // applyDeadline bounds the next request by ctx, and clears a deadline left by
 // an earlier request when ctx has none: a reused connection must not inherit
 // a deadline that has already passed.
@@ -110,7 +127,7 @@ func (c *Conn) roundTrip(ctx context.Context, req []byte, batch bool, name strin
 		return nil, fmt.Errorf("write %s request: %w", name, err)
 	}
 	r := newResponse(batch)
-	if err := r.readFrom(c.conn); err != nil {
+	if err := r.readFrom(c.reader()); err != nil {
 		if isTimeout(err) {
 			c.pending = r.discardRest()
 		} else {
@@ -127,7 +144,7 @@ func (c *Conn) roundTrip(ctx context.Context, req []byte, batch bool, name strin
 // reports whether the connection is back at a request boundary.
 func (c *Conn) drain(timeout time.Duration) bool {
 	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
-	err := c.pending.readFrom(c.conn)
+	err := c.pending.readFrom(c.reader())
 	_ = c.conn.SetDeadline(time.Time{})
 	if err != nil {
 		c.broken = true
@@ -959,6 +976,12 @@ func (p *ConnPool) dial(ctx context.Context, addr string) (*Conn, error) {
 
 // Put returns a connection to the pool, or closes it if the pool is full/unknown.
 func (p *ConnPool) Put(addr string, conn *Conn) {
+	// Bytes nobody asked for are already in the read buffer, where peerOpen
+	// cannot see them: the next request would be answered with them.
+	if conn.br != nil && conn.br.Buffered() > 0 {
+		p.discard(addr, conn)
+		return
+	}
 	conn.touch()
 	p.mu.Lock()
 	p.takeBackLocked(addr, conn)

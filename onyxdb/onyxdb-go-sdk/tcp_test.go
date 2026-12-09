@@ -124,6 +124,60 @@ func key12(s string) []byte {
 	return k
 }
 
+// countingConn counts the reads that reach the socket.
+type countingConn struct {
+	net.Conn
+	reads int
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	c.reads++
+	return c.Conn.Read(p)
+}
+
+// A batch response is read from the socket through the connection's buffer,
+// not with one read per found byte, length and value (3 per hit).
+func TestBatchLookup_ReadsTheResponseThroughABuffer(t *testing.T) {
+	const n = 50
+	keys, vals := make([][]byte, n), make([][]byte, n)
+	for i := range keys {
+		keys[i] = []byte(fmt.Sprintf("k%d", i))
+		if i%5 != 0 { // every fifth key is a miss
+			vals[i] = []byte(fmt.Sprintf("value-%d", i))
+		}
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		if readRequest(server) == nil {
+			server.Write(encodeBatch(vals...))
+		}
+	}()
+	cc := &countingConn{Conn: client}
+	c := &Conn{conn: cc, lastUsed: time.Now()}
+
+	got, err := c.StringBatchLookup(context.Background(), keys)
+	require.NoError(t, err)
+	assert.Equal(t, vals, got)
+	assert.LessOrEqual(t, cc.reads, 2, "unbuffered, this response takes over 100 reads")
+}
+
+// A value larger than the read buffer still arrives whole.
+func TestSingleLookup_ValueLargerThanTheReadBuffer(t *testing.T) {
+	k := key12("big")
+	big := make([]byte, 3*readBufSize+7)
+	for i := range big {
+		big[i] = byte(i)
+	}
+	c := pipeConn(map[string][]byte{string(k): big})
+	defer c.Close()
+
+	val, err := c.SingleLookup(context.Background(), k)
+	require.NoError(t, err)
+	assert.Equal(t, big, val)
+}
+
 // ── SingleLookup ────────────────────────────────────────────────────────────
 
 func TestSingleLookup_Hit(t *testing.T) {
@@ -557,6 +611,29 @@ func TestConnPool_PutFullClosesConn(t *testing.T) {
 	c2, _ := Dial(addr, time.Second)
 	p.Put(addr, c1)
 	p.Put(addr, c2) // full → closed
+}
+
+// A response followed by bytes nobody asked for leaves them in the read
+// buffer: Put closes the connection instead of pooling one whose next answer
+// would be those bytes.
+func TestConnPool_PutClosesAConnWithUnreadBufferedBytes(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	go func() {
+		if readRequest(server) == nil {
+			server.Write(append(encodeValue([]byte("first")), encodeValue([]byte("stale"))...))
+		}
+	}()
+	c := &Conn{conn: client, lastUsed: time.Now()}
+	val, err := c.SingleLookup(context.Background(), key12("k"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("first"), val)
+
+	p := quietPool(1)
+	defer p.Close()
+	p.Put("pod", c)
+	assert.True(t, isClosed(c))
+	assert.Zero(t, p.pooled("pod"))
 }
 
 func TestConnPool_GetAfterClose(t *testing.T) {
