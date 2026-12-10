@@ -581,8 +581,8 @@ func TestWrapCache_MGet_DiskRead_FeedsHotReadProbe(t *testing.T) {
 		t.Fatalf("MGet from disk = (%q, found %v), want (payload, true)", results[0].Value, results[0].Found)
 	}
 
-	if held := wc.hotReadProbe.lookup(wc.hash(key)); held != 0b111 {
-		t.Fatalf("probe lookup after one disk read = %03b, want 111", held)
+	if held, all := wc.hotReadProbe.lookup(wc.hash(key)), uint8(1<<len(hotReadProbeSizes)-1); held != all {
+		t.Fatalf("probe lookup after one disk read = %b, want %b", held, all)
 	}
 }
 

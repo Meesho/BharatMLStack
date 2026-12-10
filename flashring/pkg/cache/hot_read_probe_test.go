@@ -18,14 +18,14 @@ func TestHotReadProbe_CountsRepeatReadsUntilSlotIsTaken(t *testing.T) {
 	}
 
 	p.read(h, &hits)
-	if want := [len(hotReadProbeSizes)]int64{1, 1, 1}; hits != want {
+	if want := [len(hotReadProbeSizes)]int64{1, 1, 1, 1, 1}; hits != want {
 		t.Fatalf("repeat read: hits = %v, want %v", hits, want)
 	}
 
 	// A hash that shares h's slot in the smallest table only evicts it there.
 	p.read(h+uint32(hotReadProbeSizes[0]), &hits)
 	p.read(h, &hits)
-	if want := [len(hotReadProbeSizes)]int64{1, 2, 2}; hits != want {
+	if want := [len(hotReadProbeSizes)]int64{1, 2, 2, 2, 2}; hits != want {
 		t.Fatalf("after eviction from the smallest table: hits = %v, want %v", hits, want)
 	}
 }
@@ -47,8 +47,8 @@ func TestHotReadProbe_OnlyASuccessfulReadAdmits(t *testing.T) {
 		if hits != [len(hotReadProbeSizes)]int64{} {
 			t.Fatalf("h=%#x: reads issued before the first finished counted as hits: %v", h, hits)
 		}
-		if held := p.lookup(h); held != 0b111 {
-			t.Fatalf("h=%#x: lookup after a successful read = %03b, want 111", h, held)
+		if all := uint8(1<<len(hotReadProbeSizes) - 1); p.lookup(h) != all {
+			t.Fatalf("h=%#x: lookup after a successful read = %b, want %b", h, p.lookup(h), all)
 		}
 	}
 }

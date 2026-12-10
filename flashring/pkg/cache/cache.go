@@ -83,7 +83,7 @@ type Config struct {
 
 	// EnableHotReadProbe turns on the MGet hot-read probe, which estimates
 	// how many disk reads an in-memory read cache would serve. It holds
-	// about 11 MB per cache and reports only when metrics are enabled.
+	// about 61 MB per cache and reports only when metrics are enabled.
 	// Default false.
 	EnableHotReadProbe bool
 
