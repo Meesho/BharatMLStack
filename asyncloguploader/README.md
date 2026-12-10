@@ -143,7 +143,6 @@ type Config struct {
     PreallocateFileSize int64         // Preallocation size (0 = disabled)
     RotateInterval      time.Duration // Max file age: close a file this long after it opened, e.g. time.Hour (0 = disabled)
     FlushInterval       time.Duration // Periodic flush interval (default: 10s)
-    RotateInterval      time.Duration // Max file age; 0 = off (see Time-based rotation)
     RotateCheckInterval time.Duration // How often the file age is checked (default: 10s)
     FlushTimeout        time.Duration // Write completion timeout (default: 10ms)
     GCSUploadConfig     *GCSUploadConfig // Optional: GCS upload config (scans log dir)
