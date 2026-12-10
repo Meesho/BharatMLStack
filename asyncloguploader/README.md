@@ -220,8 +220,8 @@ the shard fills. With `RotateInterval` set (for example `time.Hour`), a file is 
 it is that old, even if it has not reached `MaxFileSize`: **whichever of the size or the age limit comes
 first**. Two paths enforce it:
 
-- The size check before every write also checks the file's age. The age rule does not pre-create the
-  next file: it is created when the file is due (a few ms of fallocate), unless the 90% rule already made one.
+- The size check before every write also checks the file's age, and pre-creates the next file in the
+  last 10s before the limit, like the 90% rule does for size, so the swap does not wait on file creation.
 - A timer closes the file of a quiet logger that is not writing. It writes out every buffer holding data,
   partly filled ones included, first, and fires 2s before the limit so those records stay in the old file.
 

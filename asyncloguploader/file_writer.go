@@ -51,10 +51,9 @@ func generateFileName(baseName, podName, timestamp string) string {
 	return fmt.Sprintf("%s_%s.log.tmp", baseName, timestamp)
 }
 
-// staleSpareWindow: at age rotation, a next file created more than this before the file was due (by the
-// 90% size rule) carries an old time in its name and age, so it is replaced. The age rule does not
-// create a next file ahead of time (only at rotation): like prod, an idle spare exists only after 90%.
-const staleSpareWindow = 10 * time.Second
+// nextFileLead is how long before a file is due for age rotation the next file is pre-created, so the
+// swap does not wait on file creation and fallocate (the time counterpart of the 90% size rule).
+const nextFileLead = 10 * time.Second
 
 // OpenedAt implements FileWriter.
 func (fw *SizeFileWriter) OpenedAt() time.Time {
@@ -81,19 +80,23 @@ func (fw *SizeFileWriter) RotateIfOlderThan(age time.Duration) error {
 	return err
 }
 
-// rotateAgedLocked closes the current file if it was opened at least age before now. It reports whether
-// it rotated. The caller holds rotationMu.
+// rotateAgedLocked closes the current file if it was opened at least age before now, and in the last
+// nextFileLead before that pre-creates the next file. It reports whether it rotated. The caller holds
+// rotationMu.
 func (fw *SizeFileWriter) rotateAgedLocked(now time.Time, age time.Duration) (bool, error) {
 	if fw.file == nil || age <= 0 {
 		return false, nil
 	}
 	due := fw.openedAt.Add(age)
 	if now.Before(due) {
+		if fw.nextFile == nil && !now.Before(due.Add(-nextFileLead)) {
+			_ = fw.createNextFile() // best effort, like the 90% size path: retried on the next check
+		}
 		return false, nil
 	}
 
 	// A next file pre-created long before (by the 90% size path) carries an old time in its name: drop it.
-	if fw.nextFile != nil && fw.nextOpenedAt.Before(due.Add(-staleSpareWindow)) {
+	if fw.nextFile != nil && fw.nextOpenedAt.Before(due.Add(-nextFileLead)) {
 		_ = fw.nextFile.Close()
 		if fw.nextFilePath != fw.filePath { // same-second names collide; never delete the live file
 			_ = os.Remove(fw.nextFilePath)
