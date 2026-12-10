@@ -49,6 +49,9 @@ func (u *Uploader) uploadZstdCopy(ctx context.Context, filePath string, buf []by
 	w := u.client.Bucket(u.config.Bucket).Object(object).NewWriter(ctx)
 	w.ChunkSize = u.config.ChunkSize
 	w.ContentType = "application/zstd" // no Content-Encoding: GCS transcodes gzip only; readers decompress
+	// CustomTime is set so bucket lifecycle rules keyed on daysSinceCustomTime (e.g. a retention TTL on
+	// the zstd prefix) apply to these copies; an object without it never matches such a rule.
+	w.CustomTime = start.UTC()
 	if srcGeneration > 0 {
 		w.Metadata = map[string]string{MetaSrcGeneration: strconv.FormatInt(srcGeneration, 10)}
 	}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/klauspost/compress/zstd"
@@ -80,6 +81,8 @@ func TestEmulator_UploadsRawAndZstdCopy(t *testing.T) {
 	zst, zAttrs := readObject(t, c, "zst-test-both", "zst-root/model-a/2026-11-29/01/model-a--pod-1_2026-11-29_01-37-39.log.zst")
 	assert.Equal(t, "application/zstd", zAttrs.ContentType)
 	assert.Equal(t, strconv.FormatInt(rawAttrs.Generation, 10), zAttrs.Metadata[MetaSrcGeneration], "zst records the .log generation")
+	assert.False(t, zAttrs.CustomTime.IsZero(), "zst has CustomTime so daysSinceCustomTime lifecycle rules apply")
+	assert.WithinDuration(t, time.Now(), zAttrs.CustomTime, time.Minute)
 	dec, _ := zstd.NewReader(nil)
 	defer dec.Close()
 	back, err := dec.DecodeAll(zst, nil)
@@ -101,6 +104,7 @@ func TestEmulator_ZstdOnlySkipsRawAndMetadata(t *testing.T) {
 	assert.ErrorIs(t, err, storage.ErrObjectNotExist, "no raw .log in ZstdOnly mode")
 	_, zAttrs := readObject(t, c, "zst-test-only", "zst-root/model-a/2026-11-29/01/model-a--pod-1_2026-11-29_01-37-39.log.zst")
 	assert.NotContains(t, zAttrs.Metadata, MetaSrcGeneration)
+	assert.False(t, zAttrs.CustomTime.IsZero(), "ZstdOnly copies get CustomTime too")
 }
 
 func TestEmulator_ZstdOffUploadsRawOnly(t *testing.T) {
