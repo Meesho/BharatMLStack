@@ -150,8 +150,9 @@ func TestSizeFileWriter_WriteRotatesOldFile(t *testing.T) {
 	assert.True(t, bytes.HasPrefix(got, []byte("new-hour")))
 }
 
-// In the last nextFileLead before the age limit the next file is pre-created, like the 90% size rule.
-func TestSizeFileWriter_PreCreatesNextFileBeforeAgeLimit(t *testing.T) {
+// The age rule does not pre-create a next file before the limit (prod: a spare exists only after the 90%
+// size rule), so a shutdown just before the hour leaves no extra empty .log.tmp behind.
+func TestSizeFileWriter_NoNextFileBeforeAgeLimit(t *testing.T) {
 	w, _ := newAgeWriter(t, 128<<20)
 	w.openedAt = time.Now().Add(-30 * time.Minute)
 	_, err := w.WriteVectored([][]byte{[]byte("a")})
@@ -162,7 +163,7 @@ func TestSizeFileWriter_PreCreatesNextFileBeforeAgeLimit(t *testing.T) {
 	w.openedAt = time.Now().Add(-time.Hour + 5*time.Second)
 	_, err = w.WriteVectored([][]byte{[]byte("b")})
 	require.NoError(t, err)
-	assert.NotNil(t, w.nextFile, "next file is ready 5s before the hour is up")
+	assert.Nil(t, w.nextFile, "no next file 5s before the hour is up")
 	assert.Empty(t, filesWithSuffix(t, w.baseDir, ".log"), "the file itself is not closed yet")
 }
 
