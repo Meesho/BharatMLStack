@@ -29,12 +29,17 @@ type SizeFileWriter struct {
 	fd          int
 	filePath    string
 	fileOffset  atomic.Int64
-	maxFileSize int64 // Maximum file size before rotation
+	maxFileSize int64         // Maximum file size before rotation
+	maxFileAge  time.Duration // Close a file this long after it was opened (0 = disabled)
 
 	// Next file (for rotation)
 	nextFile     *os.File
 	nextFd       int
 	nextFilePath string
+
+	// When each file was opened (its name carries this timestamp); used for age rotation
+	openedAt     time.Time
+	nextOpenedAt time.Time
 
 	// Configuration
 	baseDir             string
@@ -67,7 +72,8 @@ func NewSizeFileWriter(config Config, metricTags []string) (*SizeFileWriter, err
 
 	// Generate timestamped filename for initial file (consistent naming)
 	// Use .log.tmp during active write; rename to .log on rotation/close
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
+	openedAt := time.Now()
+	timestamp := openedAt.Format("2006-01-02_15-04-05")
 	initialPath := filepath.Join(baseDir, generateFileName(baseFileName, podName, timestamp))
 
 	// Open initial file with preallocation (always starts at offset 0 for new files)
@@ -80,7 +86,9 @@ func NewSizeFileWriter(config Config, metricTags []string) (*SizeFileWriter, err
 		file:                file,
 		fd:                  int(file.Fd()),
 		filePath:            initialPath,
+		openedAt:            openedAt,
 		maxFileSize:         config.MaxFileSize,
+		maxFileAge:          config.RotateInterval,
 		baseDir:             baseDir,
 		baseFileName:        baseFileName,
 		podName:             podName,
@@ -203,14 +211,26 @@ func (fw *SizeFileWriter) Close() error {
 
 // rotateIfNeeded checks if rotation is needed based on file size and performs it if necessary
 func (fw *SizeFileWriter) rotateIfNeeded() error {
-	// If rotation is disabled (maxFileSize is 0), skip
-	if fw.maxFileSize <= 0 {
+	// Rotation is off only when both the size and the age limit are off
+	if fw.maxFileSize <= 0 && fw.maxFileAge <= 0 {
 		return nil
 	}
 
 	// Acquire rotation mutex once (prevents concurrent rotations and ensures atomic checks)
 	fw.rotationMu.Lock()
 	defer fw.rotationMu.Unlock()
+
+	// Age limit: close the file once it is maxFileAge old (and pre-create the next one shortly before).
+	// A failed age rotation fails the write, exactly like a failed size rotation below.
+	if rotated, err := fw.rotateAgedLocked(time.Now(), fw.maxFileAge); err != nil {
+		metric.Incr(MetricFileWriterTimeRotationFailed, fw.metricTags)
+		return err
+	} else if rotated {
+		return nil
+	}
+	if fw.maxFileSize <= 0 {
+		return nil
+	}
 
 	// Get current offset (after acquiring lock to ensure consistency)
 	currentOffset := fw.fileOffset.Load()
@@ -248,7 +268,8 @@ func (fw *SizeFileWriter) rotateIfNeeded() error {
 
 // createNextFile creates a new file for rotation with preallocation
 func (fw *SizeFileWriter) createNextFile() error {
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
+	nextOpenedAt := time.Now()
+	timestamp := nextOpenedAt.Format("2006-01-02_15-04-05")
 	nextPath := filepath.Join(fw.baseDir, generateFileName(fw.baseFileName, fw.podName, timestamp))
 
 	// Try to open new file with preallocation
@@ -269,6 +290,7 @@ func (fw *SizeFileWriter) createNextFile() error {
 	fw.nextFile = file
 	fw.nextFd = int(file.Fd())
 	fw.nextFilePath = nextPath
+	fw.nextOpenedAt = nextOpenedAt
 
 	return nil
 }
@@ -315,6 +337,7 @@ func (fw *SizeFileWriter) swapFiles() error {
 	fw.file = fw.nextFile
 	fw.fd = fw.nextFd
 	fw.filePath = fw.nextFilePath
+	fw.openedAt = fw.nextOpenedAt
 	fw.fileOffset.Store(0) // Reset offset for new file
 
 	fw.nextFile = nil

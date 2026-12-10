@@ -22,6 +22,8 @@ const (
 	MetricLogBytesFlushDuration      = "logBytesFlushDuration"
 	MetricFileWriterWriteDuration    = "fileWriterWriteDuration"
 	MetricFileWriterRotationCount    = "fileWriterRotationCount"
+	MetricFileWriterTimeRotation     = "fileWriterTimeRotationCount"
+	MetricFileWriterTimeRotationFailed = "fileWriterTimeRotationFailed"
 	MetricUploadFile                 = "uploadFile"
 	MetricUploadFileFailed           = "uploadFileFailed"
 	MetricUploadFileDuration         = "uploadFileDuration"

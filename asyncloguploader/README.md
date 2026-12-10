@@ -141,7 +141,9 @@ type Config struct {
     LogFilePath         string        // Base log file path (required)
     MaxFileSize         int64         // Max file size before rotation (0 = disabled)
     PreallocateFileSize int64         // Preallocation size (0 = disabled)
+    RotateInterval      time.Duration // Max file age: close a file this long after it opened, e.g. time.Hour (0 = disabled)
     FlushInterval       time.Duration // Periodic flush interval (default: 10s)
+    RotateCheckInterval time.Duration // How often the file age is checked (default: 10s)
     FlushTimeout        time.Duration // Write completion timeout (default: 10ms)
     GCSUploadConfig     *GCSUploadConfig // Optional: GCS upload config (scans log dir)
 }
@@ -211,6 +213,24 @@ The flush threshold is fixed at 25% of shards. When 25% of shards are ready, a b
 - **Small files (100MB)**: More frequent uploads, easier processing
 - **Medium files (500MB)**: Balanced (recommended)
 - **Large files (1GB+)**: Less frequent uploads, longer processing time
+
+#### Time-based rotation
+
+Size alone never closes a file on a quiet logger, and records smaller than a shard stay in memory until
+the shard fills. With `RotateInterval` set (for example `time.Hour`), a file is closed and uploaded once
+it is that old, even if it has not reached `MaxFileSize`: **whichever of the size or the age limit comes
+first**. Two paths enforce it:
+
+- The size check before every write also checks the file's age, and pre-creates the next file in the
+  last 10s before the limit, like the 90% rule does for size, so the swap does not wait on file creation.
+- Every `RotateCheckInterval` (default 10s) the flush worker checks the file's age, which closes the file of a
+  quiet logger that is not writing. It writes out every buffer holding data, partly filled ones included,
+  first, and closes the file up to `RotateCheckInterval`+2s before the limit so those records stay in the old file.
+- If the next file cannot be created, it fails like the 128 MB rule: the periodic check does not retry, and each
+  later write retries the rotation; a write that fails drops its records, as a failed size rotation does.
+
+A file with nothing written to it is deleted instead of uploaded. Files are not aligned to clock hours: a
+file opened at 10:20 is closed by 11:20.
 
 ## File Format
 

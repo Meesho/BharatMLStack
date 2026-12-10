@@ -169,8 +169,44 @@ func (l *Logger) flushWorker() {
 	flushList := make([]*Buffer, 0, l.shardCollection.NumShards()*2) // *2 for both buffers
 	uniqueShards := make(map[uint32]bool)                            // Track unique shards for threshold
 
+	// Age rotation (Config.RotateInterval): every RotateCheckInterval the worker checks the file's age and closes
+	// a quiet logger's file once it is old enough; busy loggers also hit the limit in the file writer's
+	// size check. Runs here, on the only goroutine that writes the file. The check closes the file up to
+	// rotateAgeLead before RotateInterval (one tick plus a margin), so a tick always lands before the size
+	// check would rotate and buffered records still go to the old file.
+	var ageTicker *time.Ticker
+	var ageC <-chan time.Time // nil (never fires) when RotateInterval is 0
+	rotateAge := l.config.RotateInterval - rotateAgeLead(l.config.RotateCheckInterval)
+	// rotateBlocked: the rotation failed. Like the 128 MB rule, the tick does not retry it; every later
+	// write retries it in the file writer's size check, until one opens a new file.
+	rotateBlocked := false
+	if l.config.RotateInterval > 0 {
+		ageTicker = time.NewTicker(l.config.RotateCheckInterval)
+		defer ageTicker.Stop()
+		ageC = ageTicker.C
+	}
+
 	for {
 		select {
+		case <-ageC:
+			// Not old enough yet, or a rotation (size, or a write after a failed age rotation) opened a
+			// newer file.
+			if time.Since(l.fileWriter.OpenedAt()) < rotateAge {
+				rotateBlocked = false
+				break
+			}
+			// The rotation failed earlier: leave the retries to writes (prod behaviour).
+			if rotateBlocked {
+				break
+			}
+			var err error
+			flushList, err = l.flushAllAndRotate(flushList, rotateAge)
+			uniqueShards = make(map[uint32]bool)
+			for _, b := range flushList {
+				uniqueShards[b.ShardID()] = true
+			}
+			rotateBlocked = err != nil
+
 		case buffer := <-l.flushChan:
 			// Deduplicate: Check if buffer already in list (by pointer)
 			alreadyInList := false
@@ -366,4 +402,82 @@ func (l *Logger) Close() error {
 
 	// Close file writer
 	return l.fileWriter.Close()
+}
+
+// rotateAgeMargin is added to one RotateCheckInterval to give rotateAgeLead.
+const rotateAgeMargin = 2 * time.Second
+
+// rotateAgeLead is how much earlier than RotateInterval the periodic check may close a file: one
+// RotateCheckInterval, so some tick always falls in the window, plus a margin for a late tick. Closing early
+// keeps the size check in the file writer (which rotates at exactly RotateInterval, before a write) from
+// moving the records the check is flushing into the next file.
+func rotateAgeLead(checkInterval time.Duration) time.Duration {
+	return checkInterval + rotateAgeMargin
+}
+
+// flushAllAndRotate writes every buffer holding data, partly filled ones included, then rotates the file
+// if it is at least age old. It must run on the flushWorker goroutine. pending is the worker's
+// not-yet-flushed list; the returned list holds buffers queued again while this ran. The error is the
+// failed rotation, if any.
+func (l *Logger) flushAllAndRotate(pending []*Buffer, age time.Duration) ([]*Buffer, error) {
+	// 1. Everything already swapped out: queued buffers and inactive buffers still holding data.
+	pending = l.drainInto(pending, false)
+	for _, shard := range l.shardCollection.Shards() {
+		if b := shard.GetInactiveBuffer(); b.HasData() {
+			pending = appendUnique(pending, b)
+		}
+	}
+	if len(pending) > 0 {
+		l.flushBuffers(pending)
+	}
+
+	// 2. Partly filled active buffers: swap them out (the inactive side is empty now) and write only the
+	// swapped-out buffer, as a normal size flush does. Never the active buffer: requests may already be
+	// writing into it, and flushing then resetting it would lose those records.
+	var swapped []*Buffer
+	for _, shard := range l.shardCollection.Shards() {
+		if shard.Offset() > headerOffset {
+			shard.trySwap()
+		}
+		if b := shard.GetInactiveBuffer(); b.HasData() {
+			swapped = appendUnique(swapped, b)
+		}
+	}
+	if len(swapped) > 0 {
+		l.flushBuffers(swapped)
+	}
+
+	// 3. Close the file so the uploader picks it up.
+	err := l.fileWriter.RotateIfOlderThan(age)
+	if err != nil {
+		metric.Incr(MetricFileWriterTimeRotationFailed, l.metricTags)
+		logger.Error().Err(err).Msgf("time-based rotation failed; writes retry it (event=%s)", l.eventName)
+	}
+
+	// trySwap also queued the buffers written in step 2; keep only ones that filled up again meanwhile.
+	return l.drainInto(pending[:0], true), err
+}
+
+// drainInto moves queued buffers from flushChan into list without blocking. onlyWithData drops buffers
+// that were already written and reset.
+func (l *Logger) drainInto(list []*Buffer, onlyWithData bool) []*Buffer {
+	for {
+		select {
+		case b := <-l.flushChan:
+			if !onlyWithData || b.HasData() {
+				list = appendUnique(list, b)
+			}
+		default:
+			return list
+		}
+	}
+}
+
+func appendUnique(list []*Buffer, b *Buffer) []*Buffer {
+	for _, x := range list {
+		if x == b {
+			return list
+		}
+	}
+	return append(list, b)
 }
