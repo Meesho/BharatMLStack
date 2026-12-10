@@ -81,6 +81,12 @@ type Config struct {
 	// rate at which the saved syscalls are worth that core.
 	DisableSQPoll bool
 
+	// EnableHotReadProbe turns on the MGet hot-read probe, which estimates
+	// how many disk reads an in-memory read cache would serve. It holds
+	// about 11 MB per cache and reports only when metrics are enabled.
+	// Default false.
+	EnableHotReadProbe bool
+
 	// FreqBands holds three upper bounds in [cold, warm, hot] order.
 	// RecencyBands holds three upper bounds in [hot, warm, cold] order
 	// (reversed because lower last-access timestamps mean more recent).
@@ -176,6 +182,8 @@ type WrapCache struct {
 	hits, gets     atomic.Uint64
 	hitRateStop    chan struct{} // nil unless GridSearchEnabled
 	hitRateStopped chan struct{}
+
+	hotReadProbe *hotReadProbe // nil unless Config.EnableHotReadProbe and metrics are on
 }
 
 // hitRateSampleInterval is how often the cache hands the predictor a
@@ -307,6 +315,9 @@ func NewWrapCache(config Config, mountPoint string) (*WrapCache, error) {
 		iouringReader: readRing,
 		iouringWriter: writeRing,
 		seed:          seed,
+	}
+	if config.EnableHotReadProbe && metrics.Enabled() {
+		wc.hotReadProbe = newHotReadProbe()
 	}
 	if config.GridSearchEnabled {
 		wc.hitRateStop = make(chan struct{})
@@ -559,6 +570,31 @@ type MGetResult struct {
 	Expired bool
 }
 
+// mgetShardTally holds one shard's share of an MGet's shard-tagged counters.
+type mgetShardTally struct{ gets, hits, expired, rewrites int64 }
+
+// emitMGetShardTally sends each touched shard's counters once, through count
+// (metrics.Count outside tests).
+func emitMGetShardTally(perShard []mgetShardTally, count func(name string, n int64, tags []string)) {
+	for s := range perShard {
+		t := &perShard[s]
+		if t.gets == 0 {
+			continue
+		}
+		tag := metrics.GetShardTag(uint32(s))
+		count(metrics.KEY_GETS, t.gets, tag)
+		if t.hits > 0 {
+			count(metrics.KEY_HITS, t.hits, tag)
+		}
+		if t.expired > 0 {
+			count(metrics.KEY_EXPIRED_ENTRIES, t.expired, tag)
+		}
+		if t.rewrites > 0 {
+			count(metrics.KEY_REWRITES, t.rewrites, tag)
+		}
+	}
+}
+
 // MGet fetches multiple keys in a single call, batching disk I/O through
 // io_uring for significantly lower and more consistent latency than issuing
 // individual Get calls (even concurrently via goroutines).
@@ -576,18 +612,42 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 		keyIdx   int
 		key      string
 		shardIdx uint32
+		hash     uint32
+		probeHit uint8 // hotReadProbe.lookup result, taken when the read is issued
 		meta     filecache.MGetMeta
 	}
 
 	var diskReads []pendingEntry
 
-	// One counter update per batch, not per key.
-	var hits uint64
+	// Counters are tallied and sent once per batch: a StatsD call per key
+	// was a measurable share of MGet's CPU.
+	var (
+		hits       uint64
+		lookups    filecache.MGetTally
+		perShard   []mgetShardTally
+		scratch    mgetShardTally
+		probeHits  [len(hotReadProbeSizes)]int64
+		probeReads int64
+	)
+	// The per-shard tallies are only ever read by the metrics emit, so with
+	// metrics off (or no keys) every update lands in scratch instead.
+	if metrics.Enabled() && len(keys) > 0 {
+		perShard = make([]mgetShardTally, len(wc.shards))
+	}
+	shardTally := func(shardIdx uint32) *mgetShardTally {
+		if perShard == nil {
+			return &scratch
+		}
+		return &perShard[shardIdx]
+	}
 	defer func() {
 		if wc.hitRateStop != nil {
 			wc.gets.Add(uint64(len(keys)))
 			wc.hits.Add(hits)
 		}
+		lookups.Emit()
+		emitMGetShardTally(perShard, metrics.Count)
+		wc.hotReadProbe.emit(probeReads, &probeHits)
 	}()
 
 	// ── Phase 1: index lookups + memtable checks (sequential, all in-memory) ──
@@ -595,11 +655,12 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 		h32 := wc.hash(key)
 		shardIdx := h32 % uint32(len(wc.shards))
 
-		meta := wc.shards[shardIdx].GetMetaForMGet(key)
-		metrics.Incr(metrics.KEY_GETS, metrics.GetShardTag(shardIdx))
+		meta := wc.shards[shardIdx].GetMetaForMGet(key, &lookups)
+		tally := shardTally(shardIdx)
+		tally.gets++
 
 		if meta.Expired {
-			metrics.Incr(metrics.KEY_EXPIRED_ENTRIES, metrics.GetShardTag(shardIdx))
+			tally.expired++
 			results[i] = MGetResult{Expired: true}
 			continue
 		}
@@ -613,11 +674,11 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 			val, ok := wc.shards[shardIdx].ValidateAndExtract(meta.Value, key, meta.Length, false)
 			if ok {
 				hits++
-				metrics.Incr(metrics.KEY_HITS, metrics.GetShardTag(shardIdx))
+				tally.hits++
 				results[i] = MGetResult{Value: val, Found: true}
 			}
 			if meta.ShouldReWrite && ok {
-				metrics.Incr(metrics.KEY_REWRITES, metrics.GetShardTag(shardIdx))
+				tally.rewrites++
 				valCopy := make([]byte, len(val))
 				copy(valCopy, val)
 				go wc.rewrite(key, valCopy, meta.RemainingTTL)
@@ -631,6 +692,7 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 				keyIdx:   i,
 				key:      key,
 				shardIdx: shardIdx,
+				hash:     h32,
 				meta:     meta,
 			})
 		}
@@ -698,6 +760,15 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 		groups[g].pending = pr
 	}
 
+	// Probe lookups belong to the moment a read is issued. They are random
+	// memory accesses, so they run here, overlapping the disk reads, rather
+	// than before submission.
+	if wc.hotReadProbe != nil {
+		for i := range diskReads {
+			diskReads[i].probeHit = wc.hotReadProbe.lookup(diskReads[i].hash)
+		}
+	}
+
 	// ── Phase 4: collect completions, scatter to individual keys ──
 	for _, grp := range groups {
 		if grp.pending == nil {
@@ -725,11 +796,13 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 			val, ok := wc.shards[dr.shardIdx].ValidateAndExtract(keyBuf, dr.key, dr.meta.Length, true)
 			if ok {
 				hits++
-				metrics.Incr(metrics.KEY_HITS, metrics.GetShardTag(dr.shardIdx))
+				shardTally(dr.shardIdx).hits++
+				probeReads++
+				wc.hotReadProbe.admit(dr.hash, dr.probeHit, &probeHits)
 				results[dr.keyIdx] = MGetResult{Value: val, Found: true}
 			}
 			if dr.meta.ShouldReWrite && ok {
-				metrics.Incr(metrics.KEY_REWRITES, metrics.GetShardTag(dr.shardIdx))
+				shardTally(dr.shardIdx).rewrites++
 				valCopy := make([]byte, len(val))
 				copy(valCopy, val)
 				go wc.rewrite(dr.key, valCopy, dr.meta.RemainingTTL)

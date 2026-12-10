@@ -52,6 +52,12 @@ const (
 	KEY_REWRITE_DECISION          = "flashring_rewrite_decision"
 	KEY_ACCESS_FREQ               = "flashring_access_freq"
 	KEY_LAST_ACCESS               = "flashring_last_access"
+
+	// Hot-read probe: keys MGet read from disk, and how many of those a
+	// hash-only model of an in-memory cache holding TAG_CACHE_ENTRIES
+	// entries would have served instead.
+	KEY_HOT_READ_PROBE_READS = "flashring_hot_read_probe_reads"
+	KEY_HOT_READ_PROBE_HITS  = "flashring_hot_read_probe_hits"
 )
 
 // Rewrite predictor tag keys
@@ -72,6 +78,7 @@ const (
 	TAG_SHARD_IDX          = "shard_idx"
 	TAG_READ_PATH          = "read_path"  // memtable | disk
 	TAG_STORED_CRC         = "stored_crc" // zero | nonzero
+	TAG_CACHE_ENTRIES      = "cache_entries"
 )
 
 // Application-level metric keys

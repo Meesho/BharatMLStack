@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/Meesho/BharatMLStack/flashring/internal/memtables"
 	filecache "github.com/Meesho/BharatMLStack/flashring/internal/shard"
 	"github.com/Meesho/BharatMLStack/flashring/internal/testutil/mountfs"
+	"github.com/Meesho/BharatMLStack/flashring/pkg/metrics"
 )
 
 // validConfig returns a Config that passes every check in validate().
@@ -554,6 +556,73 @@ func TestWrapCache_MGet_AfterFlush_DiskReadPath(t *testing.T) {
 	// If disk-key was found, its payload must round-trip exactly.
 	if results[0].Found && string(results[0].Value) != "disk-payload" {
 		t.Errorf("disk-key value = %q, want disk-payload", results[0].Value)
+	}
+}
+
+// A key MGet reads from disk is recorded by the hot-read probe, so reading
+// it again would count as a cache hit at every size under test.
+func TestWrapCache_MGet_DiskRead_FeedsHotReadProbe(t *testing.T) {
+	wc := newWrapCacheForTest(t)
+	wc.hotReadProbe = newHotReadProbe() // metrics are off under test
+
+	const key = "probe-key"
+	if err := wc.Put(key, []byte("payload"), testTTL); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	fillCache(t, wc) // rotates the memtable so the key moves to disk
+
+	shard := wc.shards[wc.hash(key)%uint32(len(wc.shards))]
+	if !shard.GetMetaForMGet(key, &filecache.MGetTally{}).NeedsDiskRead {
+		t.Fatal("key is not served from disk after fillCache")
+	}
+
+	results := wc.MGet([]string{key})
+	if !results[0].Found || string(results[0].Value) != "payload" {
+		t.Fatalf("MGet from disk = (%q, found %v), want (payload, true)", results[0].Value, results[0].Found)
+	}
+
+	if held := wc.hotReadProbe.lookup(wc.hash(key)); held != 0b111 {
+		t.Fatalf("probe lookup after one disk read = %03b, want 111", held)
+	}
+}
+
+// Each touched shard gets exactly one call per counter it has, carrying its
+// own totals and shard tag; zero counters and untouched shards send nothing.
+func TestEmitMGetShardTally_OneCallPerCounterPerTouchedShard(t *testing.T) {
+	metrics.BuildShardTags(4)
+
+	type call struct {
+		name string
+		n    int64
+		tag  string
+	}
+	var got []call
+	record := func(name string, n int64, tags []string) {
+		got = append(got, call{name, n, strings.Join(tags, ",")})
+	}
+
+	emitMGetShardTally([]mgetShardTally{
+		0: {gets: 5, hits: 3, expired: 1, rewrites: 2},
+		1: {},        // untouched
+		2: {gets: 4}, // all misses
+		3: {gets: 1, hits: 1},
+	}, record)
+
+	tag := func(s uint32) string { return metrics.GetShardTag(s)[0] }
+	want := []call{
+		{metrics.KEY_GETS, 5, tag(0)},
+		{metrics.KEY_HITS, 3, tag(0)},
+		{metrics.KEY_EXPIRED_ENTRIES, 1, tag(0)},
+		{metrics.KEY_REWRITES, 2, tag(0)},
+		{metrics.KEY_GETS, 4, tag(2)},
+		{metrics.KEY_GETS, 1, tag(3)},
+		{metrics.KEY_HITS, 1, tag(3)},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("emitted calls =\n%v\nwant\n%v", got, want)
+	}
+	if tag(0) == tag(2) || tag(0) == "" {
+		t.Fatalf("shard tags are not distinct: %q, %q", tag(0), tag(2))
 	}
 }
 

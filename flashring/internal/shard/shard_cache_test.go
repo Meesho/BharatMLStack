@@ -277,7 +277,7 @@ func TestShardCache_GetMetaForMGet_KeyMissing(t *testing.T) {
 	sc, cleanup := newTestShardCache(t)
 	defer cleanup()
 
-	meta := sc.GetMetaForMGet("absent")
+	meta := sc.GetMetaForMGet("absent", &MGetTally{})
 	if meta.Found || meta.Expired {
 		t.Fatalf("meta = %+v, want zero", meta)
 	}
@@ -290,7 +290,7 @@ func TestShardCache_GetMetaForMGet_KeyPresent_MemtableHit(t *testing.T) {
 	if err := sc.Put("hit", []byte("v"), 60); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	meta := sc.GetMetaForMGet("hit")
+	meta := sc.GetMetaForMGet("hit", &MGetTally{})
 	if !meta.Found {
 		t.Fatal("meta.Found = false for memtable hit")
 	}
@@ -309,9 +309,56 @@ func TestShardCache_GetMetaForMGet_KeyExpired(t *testing.T) {
 	if err := sc.Put("exp", []byte("v"), 0); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	meta := sc.GetMetaForMGet("exp")
+	meta := sc.GetMetaForMGet("exp", &MGetTally{})
 	if !meta.Expired {
 		t.Fatal("Expired = false for ttl=0 key")
+	}
+}
+
+// Each lookup outcome lands in exactly one tally counter, and one of the
+// live entries found in the index supplies the batch's data-length sample.
+func TestShardCache_GetMetaForMGet_TalliesOutcomes(t *testing.T) {
+	sc, cleanup := newTestShardCache(t)
+	defer cleanup()
+
+	if err := sc.Put("live", []byte("value"), 60); err != nil {
+		t.Fatalf("Put live: %v", err)
+	}
+	if err := sc.Put("live2", []byte("longer-value"), 60); err != nil {
+		t.Fatalf("Put live2: %v", err)
+	}
+	if err := sc.Put("gone", []byte("v"), 0); err != nil {
+		t.Fatalf("Put gone: %v", err)
+	}
+
+	liveLen := uint16(4 + len("live") + len("value"))
+	live2Len := uint16(4 + len("live2") + len("longer-value"))
+
+	// The sample is a random pick, so over many batches both live entries
+	// must supply it: the first one must not always win, and the expired
+	// one never does.
+	sampled := map[uint16]bool{}
+	for i := 0; i < 200; i++ {
+		var tally MGetTally
+		sc.GetMetaForMGet("absent", &tally)
+		sc.GetMetaForMGet("live", &tally)
+		sc.GetMetaForMGet("gone", &tally)
+		sc.GetMetaForMGet("live2", &tally)
+
+		sampled[tally.DataLength] = true
+		want := MGetTally{
+			NotFound:    1,
+			Expired:     1,
+			MemtableHit: 2,
+			DataLength:  tally.DataLength,
+			live:        2,
+		}
+		if tally != want {
+			t.Fatalf("tally = %+v, want %+v", tally, want)
+		}
+	}
+	if len(sampled) != 2 || !sampled[liveLen] || !sampled[live2Len] {
+		t.Fatalf("data-length samples = %v, want both %d and %d", sampled, liveLen, live2Len)
 	}
 }
 
@@ -322,7 +369,7 @@ func TestShardCache_ValidateAndExtract_HappyPath(t *testing.T) {
 	if err := sc.Put("vk", []byte("payload"), 60); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	meta := sc.GetMetaForMGet("vk")
+	meta := sc.GetMetaForMGet("vk", &MGetTally{})
 	val, ok := sc.ValidateAndExtract(meta.Value, "vk", meta.Length, false)
 	if !ok {
 		t.Fatal("ValidateAndExtract returned ok=false")
@@ -356,7 +403,7 @@ func TestShardCache_ValidateAndExtract_BadCRC(t *testing.T) {
 	if err := sc.Put("crc", []byte("v"), 60); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	meta := sc.GetMetaForMGet("crc")
+	meta := sc.GetMetaForMGet("crc", &MGetTally{})
 	// Corrupt one byte after the CRC prefix.
 	corrupted := make([]byte, len(meta.Value))
 	copy(corrupted, meta.Value)
@@ -374,7 +421,7 @@ func TestShardCache_ValidateAndExtract_KeyMismatch(t *testing.T) {
 	if err := sc.Put("orig", []byte("v"), 60); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	meta := sc.GetMetaForMGet("orig")
+	meta := sc.GetMetaForMGet("orig", &MGetTally{})
 	// Ask for the wrong key, same length.
 	_, ok := sc.ValidateAndExtract(meta.Value, "diff", meta.Length, false)
 	if ok {
@@ -478,7 +525,7 @@ func TestShardCache_Get_HitsDiskPath(t *testing.T) {
 	// memtable's Id; poll for that to land instead of racing it.
 	var meta MGetMeta
 	waitFor(t, 2*time.Second, "memtable id rotated past 0 (async reassignment)", func() bool {
-		meta = sc.GetMetaForMGet("ondisk")
+		meta = sc.GetMetaForMGet("ondisk", &MGetTally{})
 		return meta.Found && meta.NeedsDiskRead
 	})
 	_ = meta
@@ -635,7 +682,7 @@ func TestShardCache_GetMetaForMGet_FlushedKey_NeedsDiskRead(t *testing.T) {
 	// which already happened during the fillMemtable Puts. No need to wait
 	// for disk-flush completion — the metadata reflects the index state
 	// directly.
-	meta := sc.GetMetaForMGet("mget-disk")
+	meta := sc.GetMetaForMGet("mget-disk", &MGetTally{})
 	if !meta.Found {
 		t.Fatal("Found = false for flushed key")
 	}
@@ -690,7 +737,7 @@ func TestShardCache_GetMetaForMGet_GetBufForReadOutOfRange(t *testing.T) {
 	_, mtId, _ := sc.mm.GetMemtable()
 	sc.keyIndex.Put("mbounds", uint16(60000), 60, mtId, uint32(memtableSize-1000))
 
-	meta := sc.GetMetaForMGet("mbounds")
+	meta := sc.GetMetaForMGet("mbounds", &MGetTally{})
 	if meta.Found {
 		t.Fatal("Found = true with out-of-range memtable slice")
 	}
@@ -1123,7 +1170,7 @@ func TestShardCache_MemtableHit_ValueSurvivesPageReuse(t *testing.T) {
 	if !found {
 		t.Fatal("Get(first) not found")
 	}
-	meta := sc.GetMetaForMGet("first")
+	meta := sc.GetMetaForMGet("first", &MGetTally{})
 	mgot, ok := sc.ValidateAndExtract(meta.Value, "first", meta.Length, false)
 	if !ok {
 		t.Fatal("MGet path did not find first")

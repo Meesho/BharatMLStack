@@ -3,6 +3,7 @@ package filecache
 import (
 	"fmt"
 	"hash/crc32"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -341,21 +342,56 @@ type PendingRead struct {
 	length      uint16
 }
 
+// MGetTally accumulates the index-lookup metrics of one MGet so they are sent
+// once per batch instead of once per key. The zero value is ready to use.
+type MGetTally struct {
+	NotFound, Expired, MemtableHit, MemtableMiss int64
+	// DataLength is the stored length of one live entry the batch found in
+	// the index, picked uniformly at random so the caller's key order does
+	// not skew it: one KEY_DATA_LENGTH sample per batch.
+	DataLength uint16
+	live       uint32 // live entries found so far, for the random pick
+}
+
+// Emit sends the tally. Call once, after the batch's lookups.
+func (t *MGetTally) Emit() {
+	countIfAny(metrics.KEY_KEY_NOT_FOUND_COUNT, t.NotFound)
+	countIfAny(metrics.KEY_KEY_EXPIRED_COUNT, t.Expired)
+	countIfAny(metrics.KEY_MEMTABLE_HIT, t.MemtableHit)
+	countIfAny(metrics.KEY_MEMTABLE_MISS, t.MemtableMiss)
+	if t.DataLength > 0 {
+		metrics.Timing(metrics.KEY_DATA_LENGTH, time.Duration(t.DataLength), []string{})
+	}
+}
+
+func countIfAny(name string, n int64) {
+	if n > 0 {
+		metrics.Count(name, n, []string{})
+	}
+}
+
 // GetMetaForMGet performs an index lookup and memtable check for a single key
 // without issuing any disk I/O. This is the first phase of an MGet operation.
-func (fc *ShardCache) GetMetaForMGet(key string) MGetMeta {
+// It records the lookup's outcome in tally and emits nothing itself.
+func (fc *ShardCache) GetMetaForMGet(key string, tally *MGetTally) MGetMeta {
 	length, lastAccess, remainingTTL, freq, memId, offset, status := fc.keyIndex.Get(key)
 
 	if status == index.StatusNotFound {
-		metrics.Incr(metrics.KEY_KEY_NOT_FOUND_COUNT, []string{})
+		tally.NotFound++
 		return MGetMeta{}
 	}
 
-	metrics.Timing(metrics.KEY_DATA_LENGTH, time.Duration(length), []string{})
-
 	if status == index.StatusExpired {
-		metrics.Incr(metrics.KEY_KEY_EXPIRED_COUNT, []string{})
+		tally.Expired++
 		return MGetMeta{Expired: true}
+	}
+
+	// Reservoir sample of size one: the n-th live entry replaces the pick
+	// with probability 1/n. Expired entries are left out: the index reports
+	// no length for them.
+	tally.live++
+	if rand.Uint32N(tally.live) == 0 {
+		tally.DataLength = length
 	}
 
 	_, currMemId, _ := fc.mm.GetMemtable()
@@ -363,7 +399,7 @@ func (fc *ShardCache) GetMetaForMGet(key string) MGetMeta {
 
 	mt := fc.mm.GetMemtableById(memId)
 	if mt != nil {
-		metrics.Incr(metrics.KEY_MEMTABLE_HIT, []string{})
+		tally.MemtableHit++
 		src, exists := mt.GetBufForRead(int(offset), length)
 		if !exists {
 			return MGetMeta{ShouldReWrite: shouldReWrite}
@@ -380,7 +416,7 @@ func (fc *ShardCache) GetMetaForMGet(key string) MGetMeta {
 		}
 	}
 
-	metrics.Incr(metrics.KEY_MEMTABLE_MISS, []string{})
+	tally.MemtableMiss++
 	fileOffset := int64(uint64(memId)*uint64(fc.mm.Capacity) + uint64(offset))
 
 	return MGetMeta{
