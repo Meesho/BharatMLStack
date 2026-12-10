@@ -40,7 +40,7 @@ func TestConfig_RotateIntervalValidation(t *testing.T) {
 	}
 	c := DefaultConfig(filepath.Join(t.TempDir(), "e.log"))
 	c.RotateInterval = time.Minute
-	c.FlushInterval = 30 * time.Second
+	c.RotateCheckInterval = 30 * time.Second
 	require.Error(t, c.Validate(), "the age check must run well within RotateInterval")
 }
 

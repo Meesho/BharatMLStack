@@ -169,19 +169,19 @@ func (l *Logger) flushWorker() {
 	flushList := make([]*Buffer, 0, l.shardCollection.NumShards()*2) // *2 for both buffers
 	uniqueShards := make(map[uint32]bool)                            // Track unique shards for threshold
 
-	// Age rotation (Config.RotateInterval): every FlushInterval the worker checks the file's age and closes
+	// Age rotation (Config.RotateInterval): every RotateCheckInterval the worker checks the file's age and closes
 	// a quiet logger's file once it is old enough; busy loggers also hit the limit in the file writer's
 	// size check. Runs here, on the only goroutine that writes the file. The check closes the file up to
 	// rotateAgeLead before RotateInterval (one tick plus a margin), so a tick always lands before the size
 	// check would rotate and buffered records still go to the old file.
 	var ageTicker *time.Ticker
 	var ageC <-chan time.Time // nil (never fires) when RotateInterval is 0
-	rotateAge := l.config.RotateInterval - rotateAgeLead(l.config.FlushInterval)
+	rotateAge := l.config.RotateInterval - rotateAgeLead(l.config.RotateCheckInterval)
 	// rotateBlocked: the rotation failed. Like the 128 MB rule, the tick does not retry it; every later
 	// write retries it in the file writer's size check, until one opens a new file.
 	rotateBlocked := false
 	if l.config.RotateInterval > 0 {
-		ageTicker = time.NewTicker(l.config.FlushInterval)
+		ageTicker = time.NewTicker(l.config.RotateCheckInterval)
 		defer ageTicker.Stop()
 		ageC = ageTicker.C
 	}
@@ -404,15 +404,15 @@ func (l *Logger) Close() error {
 	return l.fileWriter.Close()
 }
 
-// rotateAgeMargin is added to one FlushInterval to give rotateAgeLead.
+// rotateAgeMargin is added to one RotateCheckInterval to give rotateAgeLead.
 const rotateAgeMargin = 2 * time.Second
 
 // rotateAgeLead is how much earlier than RotateInterval the periodic check may close a file: one
-// FlushInterval, so some tick always falls in the window, plus a margin for a late tick. Closing early
+// RotateCheckInterval, so some tick always falls in the window, plus a margin for a late tick. Closing early
 // keeps the size check in the file writer (which rotates at exactly RotateInterval, before a write) from
 // moving the records the check is flushing into the next file.
-func rotateAgeLead(flushInterval time.Duration) time.Duration {
-	return flushInterval + rotateAgeMargin
+func rotateAgeLead(checkInterval time.Duration) time.Duration {
+	return checkInterval + rotateAgeMargin
 }
 
 // flushAllAndRotate writes every buffer holding data, partly filled ones included, then rotates the file

@@ -143,6 +143,8 @@ type Config struct {
     PreallocateFileSize int64         // Preallocation size (0 = disabled)
     RotateInterval      time.Duration // Max file age: close a file this long after it opened, e.g. time.Hour (0 = disabled)
     FlushInterval       time.Duration // Periodic flush interval (default: 10s)
+    RotateInterval      time.Duration // Max file age; 0 = off (see Time-based rotation)
+    RotateCheckInterval time.Duration // How often the file age is checked (default: 10s)
     FlushTimeout        time.Duration // Write completion timeout (default: 10ms)
     GCSUploadConfig     *GCSUploadConfig // Optional: GCS upload config (scans log dir)
 }
@@ -222,9 +224,9 @@ first**. Two paths enforce it:
 
 - The size check before every write also checks the file's age, and pre-creates the next file in the
   last 10s before the limit, like the 90% rule does for size, so the swap does not wait on file creation.
-- Every `FlushInterval` (default 10s) the flush worker checks the file's age, which closes the file of a
+- Every `RotateCheckInterval` (default 10s) the flush worker checks the file's age, which closes the file of a
   quiet logger that is not writing. It writes out every buffer holding data, partly filled ones included,
-  first, and closes the file up to `FlushInterval`+2s before the limit so those records stay in the old file.
+  first, and closes the file up to `RotateCheckInterval`+2s before the limit so those records stay in the old file.
 - If the next file cannot be created, it fails like the 128 MB rule: the periodic check does not retry, and each
   later write retries the rotation; a write that fails drops its records, as a failed size rotation does.
 

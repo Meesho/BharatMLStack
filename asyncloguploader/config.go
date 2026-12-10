@@ -19,12 +19,16 @@ type Config struct {
 	// RotateInterval is the maximum age of a log file: a file is closed and uploaded once it is this old
 	// (time.Hour = one hour after it was opened), even if it has not reached MaxFileSize, whichever comes
 	// first. Partly filled buffers are written out first. 0 = disabled (size-based rotation only). Must be
-	// at least a minute. The age is checked every FlushInterval, so a file closes up to FlushInterval+2s
-	// before this age.
+	// at least a minute. The age is checked every RotateCheckInterval, so a file closes up to
+	// RotateCheckInterval+2s before this age.
 	RotateInterval time.Duration
 
+	// RotateCheckInterval is how often the file's age is checked when RotateInterval is set, so the file
+	// of a logger that is not writing is still closed (default: 10s). Unused when RotateInterval is 0.
+	RotateCheckInterval time.Duration
+
 	// Flush timing
-	FlushInterval time.Duration // How often the file's age is checked when RotateInterval is set (default: 10s)
+	FlushInterval time.Duration // Periodic flush trigger (default: 10s)
 	FlushTimeout  time.Duration // Wait for write completion before flush (default: 10ms)
 
 	// Upload configuration
@@ -89,6 +93,7 @@ func DefaultConfig(logPath string) Config {
 		PreallocateFileSize: 0, // Disabled by default
 		FlushInterval:       10 * time.Second,
 		FlushTimeout:        10 * time.Millisecond,
+		RotateCheckInterval: 10 * time.Second,
 		GCSUploadConfig:     nil, // Optional
 	}
 }
@@ -138,10 +143,13 @@ func (c *Config) Validate() error {
 	if c.RotateInterval < 0 || (c.RotateInterval > 0 && c.RotateInterval < time.Minute) {
 		return fmt.Errorf("RotateInterval must be 0 or at least 1m, got %s", c.RotateInterval)
 	}
-	// The age is checked every FlushInterval, and files close up to one FlushInterval early.
-	if c.RotateInterval > 0 && 2*rotateAgeLead(c.FlushInterval) > c.RotateInterval {
-		return fmt.Errorf("FlushInterval (%s) must be well below RotateInterval (%s): at most %s",
-			c.FlushInterval, c.RotateInterval, c.RotateInterval/2-rotateAgeMargin)
+	if c.RotateCheckInterval <= 0 {
+		c.RotateCheckInterval = 10 * time.Second
+	}
+	// The age is checked every RotateCheckInterval, and files close up to one RotateCheckInterval early.
+	if c.RotateInterval > 0 && 2*rotateAgeLead(c.RotateCheckInterval) > c.RotateInterval {
+		return fmt.Errorf("RotateCheckInterval (%s) must be well below RotateInterval (%s): at most %s",
+			c.RotateCheckInterval, c.RotateInterval, c.RotateInterval/2-rotateAgeMargin)
 	}
 
 	// Validate GCS config if provided
