@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
+	"github.com/klauspost/compress/zstd"
 	logger "github.com/rs/zerolog/log"
 	"google.golang.org/api/option"
 
@@ -39,7 +40,8 @@ type Uploader struct {
 	cancel       context.CancelFunc
 	metricTags   []string
 	chunkMgr     *ChunkManager
-	stopOnce     sync.Once // Ensures Stop() is idempotent
+	zstd         *zstd.Encoder // nil unless config.ZstdEnabled
+	stopOnce     sync.Once     // Ensures Stop() is idempotent
 }
 
 // NewUploader creates a new GCS uploader service that scans scanDir for .log files
@@ -77,6 +79,16 @@ func NewUploader(config GCSUploadConfig, scanDir string, metricTags []string) (*
 		chunkMgr:     NewChunkManager(config.MaxChunksPerCompose),
 	}
 
+	if config.ZstdEnabled {
+		enc, err := newZstdEncoder(config.ZstdLevel)
+		if err != nil {
+			client.Close()
+			cancel()
+			return nil, fmt.Errorf("failed to create zstd encoder: %w", err)
+		}
+		uploader.zstd = enc
+	}
+
 	return uploader, nil
 }
 
@@ -98,6 +110,9 @@ func (u *Uploader) Stop() {
 
 		// Close client
 		u.client.Close()
+		if u.zstd != nil {
+			_ = u.zstd.Close()
+		}
 	})
 }
 
@@ -219,12 +234,28 @@ func (u *Uploader) uploadFile(ctx context.Context, filePath string) error {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
 
-	// Generate object name
-	objectName := u.generateObjectName(filePath)
+	// Raw .log upload (skipped only in ZstdOnly mode)
+	var srcGeneration int64
+	if !u.config.ZstdOnly {
+		objectName := u.generateObjectName(filePath)
+		gen, err := u.uploadParallel(ctx, u.client, u.config.Bucket, objectName, buf, u.config.ChunkSize)
+		if err != nil {
+			return fmt.Errorf("parallel upload failed: %w", err)
+		}
+		srcGeneration = gen
+	}
 
-	// Upload using parallel chunk upload with chunk manager
-	if err := u.uploadParallel(ctx, u.client, u.config.Bucket, objectName, buf, u.config.ChunkSize); err != nil {
-		return fmt.Errorf("parallel upload failed: %w", err)
+	// zstd copy. With the raw .log uploaded, a failed copy is counted and skipped: the data is safe
+	// and readers fall back to the .log. In ZstdOnly mode it is the only copy, so the error is
+	// returned and the file is retried and kept on disk until it uploads.
+	if u.zstd != nil {
+		if err := u.uploadZstdCopy(ctx, filePath, buf, srcGeneration); err != nil {
+			if u.config.ZstdOnly {
+				return fmt.Errorf("zstd upload failed: %w", err)
+			}
+			metric.Incr(MetricUploadZstdFailed, u.metricTags)
+			logger.Warn().Err(err).Msgf("zstd copy failed for %s; raw .log uploaded", filePath)
+		}
 	}
 
 	// Clear buffer reference to help GC (buf will be garbage collected after function returns)
@@ -246,8 +277,13 @@ func (u *Uploader) uploadFile(ctx context.Context, filePath string) error {
 //
 // Fallback: flat {ObjectPrefix}{filename}
 func (u *Uploader) generateObjectName(filePath string) string {
+	return objectNameFor(u.config.ObjectPrefix, filePath)
+}
+
+// objectNameFor applies the generateObjectName layout under any object prefix.
+func objectNameFor(objectPrefix, filePath string) string {
 	fileName := filepath.Base(filePath)
-	prefix := u.config.ObjectPrefix
+	prefix := objectPrefix
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix = prefix + "/"
 	}
@@ -269,15 +305,16 @@ func (u *Uploader) generateObjectName(filePath string) string {
 	}
 
 	// Final fallback: flat structure
-	if u.config.ObjectPrefix != "" {
-		return fmt.Sprintf("%s%s", u.config.ObjectPrefix, fileName)
+	if objectPrefix != "" {
+		return fmt.Sprintf("%s%s", objectPrefix, fileName)
 	}
 	return fileName
 }
 
-// uploadParallel uploads chunks in parallel and composes them into the final object
+// uploadParallel uploads chunks in parallel and composes them into the final object.
+// It returns the generation of the composed object.
 // This is based on the existing gcs_uploader module
-func (u *Uploader) uploadParallel(ctx context.Context, client *storage.Client, bucket, object string, buf []byte, chunkSizeBytes int) error {
+func (u *Uploader) uploadParallel(ctx context.Context, client *storage.Client, bucket, object string, buf []byte, chunkSizeBytes int) (int64, error) {
 	// Calculate number of chunks
 	numChunks := (len(buf) + chunkSizeBytes - 1) / chunkSizeBytes
 
@@ -357,7 +394,7 @@ func (u *Uploader) uploadParallel(ctx context.Context, client *storage.Client, b
 		if result.err != nil {
 			// Cleanup: delete any successfully uploaded chunks
 			u.cleanupTempChunks(ctx, client, bucket, tempPrefix, numChunks)
-			return fmt.Errorf("chunk %d failed: %w", result.index, result.err)
+			return 0, fmt.Errorf("chunk %d failed: %w", result.index, result.err)
 		}
 	}
 
@@ -372,7 +409,7 @@ func (u *Uploader) uploadParallel(ctx context.Context, client *storage.Client, b
 		// Cleanup on failure
 		u.cleanupTempChunks(ctx, client, bucket, tempPrefix, numChunks)
 		logger.Error().Err(err).Msgf("Compose failed for %s (%d chunks). Chunks may remain in GCS.", object, numChunks)
-		return fmt.Errorf("compose error: %w", err)
+		return 0, fmt.Errorf("compose error: %w", err)
 	}
 
 	// Log successful compose for debugging
@@ -384,14 +421,14 @@ func (u *Uploader) uploadParallel(ctx context.Context, client *storage.Client, b
 	attrs, err := client.Bucket(bucket).Object(object).Attrs(ctx)
 	if err != nil {
 		u.cleanupTempChunks(ctx, client, bucket, tempPrefix, numChunks)
-		return fmt.Errorf("failed to get object attributes: %w", err)
+		return 0, fmt.Errorf("failed to get object attributes: %w", err)
 	}
 
 	if attrs.Size != int64(len(buf)) {
 		// Cleanup and return error
 		u.cleanupTempChunks(ctx, client, bucket, tempPrefix, numChunks)
 		_ = client.Bucket(bucket).Object(object).Delete(ctx) // Try to delete malformed object
-		return fmt.Errorf("size mismatch: expected %d bytes, got %d bytes", len(buf), attrs.Size)
+		return 0, fmt.Errorf("size mismatch: expected %d bytes, got %d bytes", len(buf), attrs.Size)
 	}
 
 	// Cleanup temporary chunk objects
@@ -400,7 +437,7 @@ func (u *Uploader) uploadParallel(ctx context.Context, client *storage.Client, b
 		// Non-fatal - main upload succeeded
 	}
 
-	return nil
+	return attrs.Generation, nil
 }
 
 // cleanupTempChunks deletes temporary chunk objects

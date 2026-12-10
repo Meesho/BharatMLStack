@@ -161,6 +161,10 @@ type GCSUploadConfig struct {
     RetryDelay          time.Duration // Retry delay (default: 5s)
     GRPCPoolSize        int           // gRPC connection pool size (default: 64)
     ScanInterval        time.Duration // Scan log dir for .log files (default: 10s)
+    ZstdEnabled         bool          // Also upload a whole-file zstd copy (default: false)
+    ZstdLevel           int           // zstd level 1-22 (default: 3)
+    ZstdObjectPrefix    string        // Prefix for the .log.zst copies (required when ZstdEnabled)
+    ZstdOnly            bool          // Upload only the .log.zst, not the .log (default: false)
 }
 ```
 
@@ -269,6 +273,23 @@ When `GCSUploadConfig` is provided, completed log files are automatically upload
 The module handles GCS's 32-chunk compose limit:
 - **≤32 chunks**: Single compose operation
 - **>32 chunks**: Multi-level compose (intermediate objects)
+
+### zstd Copies
+
+With `ZstdEnabled`, each file is compressed whole into one zstd frame (declared content size, with
+checksum) and uploaded to the same path under `ZstdObjectPrefix` with `.zst` appended:
+
+```
+{ObjectPrefix}/{event}/{date}/{hour}/{file}.log      raw
+{ZstdObjectPrefix}/{event}/{date}/{hour}/{file}.log.zst  zstd copy
+```
+
+Decompressing a copy gives the `.log` bytes unchanged, so the file format for readers does not change.
+When the raw `.log` is uploaded too (the default), the copy records the `.log` object generation under the
+`ilc-src-generation` metadata key so readers can detect a stale copy, and a failed copy is counted
+(`uploadZstdFailed`) without failing the upload. With `ZstdOnly`, the copy is the only upload: a failure
+is retried and the local file is kept until it succeeds. Compression is single-threaded on the upload
+worker, off the logging hot path. Metrics: `uploadZstdBytes`, `uploadZstdFailed`, `zstdCompressDuration`.
 
 ### GCS Credentials
 
