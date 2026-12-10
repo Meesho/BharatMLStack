@@ -175,7 +175,9 @@ func (l *Logger) flushWorker() {
 	var rotateTimer *time.Timer
 	var rotateC <-chan time.Time // nil (never fires) when RotateInterval is 0
 	rotateAge := l.config.RotateInterval - rotateTimerLead
-	rotateFailures := 0 // consecutive times the next file could not be created
+	// rotateBlocked: the timer's rotation failed. Like the 128 MB rule, the timer does not retry; every
+	// later write retries it in the file writer's size check, until one opens a new file.
+	rotateBlocked := false
 	nextRotate := func() time.Duration {
 		d := time.Until(l.fileWriter.OpenedAt().Add(rotateAge))
 		if d < time.Second {
@@ -192,26 +194,29 @@ func (l *Logger) flushWorker() {
 	for {
 		select {
 		case <-rotateC:
-			// A size rotation since the timer was set opened a newer file: then just re-arm for it.
+			// A rotation since the timer was set (size, or a write after a failed age rotation) opened a
+			// newer file: re-arm for it.
 			if time.Since(l.fileWriter.OpenedAt()) < rotateAge {
+				rotateBlocked = false
 				rotateTimer.Reset(nextRotate())
 				break
 			}
-			// Check the next file can be created before flushing anything: if it cannot, flushing
-			// partly filled buffers would only pad the old file. Retry with backoff instead.
-			if err := l.fileWriter.PrepareNext(); err != nil {
-				metric.Incr(MetricFileWriterTimeRotationFailed, l.metricTags)
-				wait := rotateRetryBackoff(rotateFailures)
-				rotateFailures++
-				logger.Error().Err(err).Msgf("age rotation: cannot create the next file, retrying in %s (event=%s)", wait, l.eventName)
-				rotateTimer.Reset(wait)
+			// The timer's rotation failed earlier: leave the retries to writes (prod behaviour), and only
+			// look again later for the new file they open.
+			if rotateBlocked {
+				rotateTimer.Reset(rotateBlockedPoll)
 				break
 			}
-			rotateFailures = 0
-			flushList = l.flushAllAndRotate(flushList, rotateAge)
+			var err error
+			flushList, err = l.flushAllAndRotate(flushList, rotateAge)
 			uniqueShards = make(map[uint32]bool)
 			for _, b := range flushList {
 				uniqueShards[b.ShardID()] = true
+			}
+			if err != nil {
+				rotateBlocked = true
+				rotateTimer.Reset(rotateBlockedPoll)
+				break
 			}
 			rotateTimer.Reset(nextRotate())
 
@@ -417,23 +422,15 @@ func (l *Logger) Close() error {
 // timer is flushing into the next file.
 const rotateTimerLead = 2 * time.Second
 
-// rotateRetryBackoff is how long the age timer waits before retrying after the next file could not be
-// created: 30s, then 1m, then every 5m.
-func rotateRetryBackoff(failures int) time.Duration {
-	switch failures {
-	case 0:
-		return 30 * time.Second
-	case 1:
-		return time.Minute
-	default:
-		return 5 * time.Minute
-	}
-}
+// rotateBlockedPoll is how often the age timer, after its rotation failed, checks whether a write has
+// since opened a new file. It only reads the file's open time; it never retries the rotation itself.
+const rotateBlockedPoll = 10 * time.Second
 
 // flushAllAndRotate writes every buffer holding data, partly filled ones included, then rotates the file
 // if it is at least age old. It must run on the flushWorker goroutine. pending is the worker's
-// not-yet-flushed list; the returned list holds buffers queued again while this ran.
-func (l *Logger) flushAllAndRotate(pending []*Buffer, age time.Duration) []*Buffer {
+// not-yet-flushed list; the returned list holds buffers queued again while this ran. The error is the
+// failed rotation, if any.
+func (l *Logger) flushAllAndRotate(pending []*Buffer, age time.Duration) ([]*Buffer, error) {
 	// 1. Everything already swapped out: queued buffers and inactive buffers still holding data.
 	pending = l.drainInto(pending, false)
 	for _, shard := range l.shardCollection.Shards() {
@@ -462,13 +459,14 @@ func (l *Logger) flushAllAndRotate(pending []*Buffer, age time.Duration) []*Buff
 	}
 
 	// 3. Close the file so the uploader picks it up.
-	if err := l.fileWriter.RotateIfOlderThan(age); err != nil {
+	err := l.fileWriter.RotateIfOlderThan(age)
+	if err != nil {
 		metric.Incr(MetricFileWriterTimeRotationFailed, l.metricTags)
-		logger.Error().Err(err).Msgf("time-based rotation failed (event=%s)", l.eventName)
+		logger.Error().Err(err).Msgf("time-based rotation failed; writes retry it (event=%s)", l.eventName)
 	}
 
 	// trySwap also queued the buffers written in step 2; keep only ones that filled up again meanwhile.
-	return l.drainInto(pending[:0], true)
+	return l.drainInto(pending[:0], true), err
 }
 
 // drainInto moves queued buffers from flushChan into list without blocking. onlyWithData drops buffers

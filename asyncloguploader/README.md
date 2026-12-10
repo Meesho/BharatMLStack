@@ -224,6 +224,8 @@ first**. Two paths enforce it:
   last 10s before the limit, like the 90% rule does for size, so the swap does not wait on file creation.
 - A timer closes the file of a quiet logger that is not writing. It writes out every buffer holding data,
   partly filled ones included, first, and fires 2s before the limit so those records stay in the old file.
+- If the next file cannot be created, it fails like the 128 MB rule: the timer does not retry, and each
+  later write retries the rotation; a write that fails drops its records, as a failed size rotation does.
 
 A file with nothing written to it is deleted instead of uploaded. Files are not aligned to clock hours: a
 file opened at 10:20 is closed by 11:20.

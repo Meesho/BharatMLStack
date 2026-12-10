@@ -24,9 +24,6 @@ type FileWriter interface {
 	// OpenedAt returns when the current file was opened (its name carries this time).
 	OpenedAt() time.Time
 
-	// PrepareNext makes sure the next file exists, creating it if needed, so a rotation can complete.
-	PrepareNext() error
-
 	// Close closes the file writer and releases resources
 	Close() error
 }
@@ -60,16 +57,6 @@ func (fw *SizeFileWriter) OpenedAt() time.Time {
 	fw.rotationMu.Lock()
 	defer fw.rotationMu.Unlock()
 	return fw.openedAt
-}
-
-// PrepareNext implements FileWriter.
-func (fw *SizeFileWriter) PrepareNext() error {
-	fw.rotationMu.Lock()
-	defer fw.rotationMu.Unlock()
-	if fw.file == nil || fw.nextFile != nil {
-		return nil
-	}
-	return fw.createNextFile()
 }
 
 // RotateIfOlderThan implements FileWriter for both the Linux (Direct I/O) and the fallback writer.

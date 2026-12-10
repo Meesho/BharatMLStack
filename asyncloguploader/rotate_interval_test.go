@@ -197,34 +197,6 @@ func TestSizeFileWriter_AgeRotationFailureFailsWriteLikeSizeRotation(t *testing.
 	}
 }
 
-func TestSizeFileWriter_PrepareNext(t *testing.T) {
-	w, dir := newAgeWriter(t, 0)
-	nextSecond()
-	require.NoError(t, w.PrepareNext())
-	require.NotNil(t, w.nextFile)
-	first := w.nextFilePath
-	require.NoError(t, w.PrepareNext())
-	assert.Equal(t, first, w.nextFilePath, "an existing next file is kept")
-
-	if os.Geteuid() == 0 {
-		return
-	}
-	w2, dir2 := newAgeWriter(t, 0)
-	_ = dir
-	nextSecond()
-	require.NoError(t, os.Chmod(dir2, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(dir2, 0o700) })
-	assert.Error(t, w2.PrepareNext(), "reports when the next file cannot be created")
-	assert.Nil(t, w2.nextFile)
-}
-
-func TestRotateRetryBackoff(t *testing.T) {
-	assert.Equal(t, 30*time.Second, rotateRetryBackoff(0))
-	assert.Equal(t, time.Minute, rotateRetryBackoff(1))
-	assert.Equal(t, 5*time.Minute, rotateRetryBackoff(2))
-	assert.Equal(t, 5*time.Minute, rotateRetryBackoff(10))
-}
-
 // Records smaller than a shard never trigger a size flush; the age rotation must still write them out.
 func TestLogger_FlushAllAndRotate_WritesPartlyFilledBuffers(t *testing.T) {
 	dir := t.TempDir()
@@ -242,7 +214,8 @@ func TestLogger_FlushAllAndRotate_WritesPartlyFilledBuffers(t *testing.T) {
 	assert.Empty(t, filesWithSuffix(t, dir, ".log"), "nothing reaches disk before the file is due")
 	nextSecond()
 
-	pending := l.flushAllAndRotate(nil, time.Second)
+	pending, err := l.flushAllAndRotate(nil, time.Second)
+	require.NoError(t, err)
 	assert.Empty(t, pending)
 	logs := filesWithSuffix(t, dir, ".log")
 	require.Len(t, logs, 1, "the due file is closed for upload")
@@ -254,4 +227,38 @@ func TestLogger_FlushAllAndRotate_WritesPartlyFilledBuffers(t *testing.T) {
 	l.LogBytes(marker)
 	require.NoError(t, l.Close())
 	assert.Len(t, filesWithSuffix(t, dir, ".log"), 2)
+}
+
+// When the timer's rotation fails it reports the error (the timer then stops retrying) and the file stays
+// open; the next write past the age limit retries the rotation and fails, like the 128 MB rule.
+func TestLogger_FlushAllAndRotate_FailureLeavesRetryToWrites(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	c := DefaultConfig(filepath.Join(dir, "event.log"))
+	c.BufferSize = 8 * 1024 * 1024
+	c.NumShards = 4
+	c.RotateInterval = time.Hour
+	l, err := NewLogger(c, "event")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700); _ = l.Close() })
+
+	l.LogBytes([]byte("record"))
+	nextSecond()
+	require.NoError(t, os.Chmod(dir, 0o500)) // no new files can be created
+
+	_, err = l.flushAllAndRotate(nil, time.Second)
+	require.Error(t, err, "the failed rotation is reported to the timer")
+	assert.Empty(t, filesWithSuffix(t, dir, ".log"), "the file stays open")
+
+	fw := l.fileWriter.(*SizeFileWriter)
+	fw.openedAt = time.Now().Add(-2 * time.Hour)
+	_, err = fw.WriteVectored([][]byte{[]byte("x")})
+	assert.Error(t, err, "a write past the age limit retries the rotation and fails, like the 128 MB rule")
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	_, err = fw.WriteVectored([][]byte{[]byte("y")})
+	require.NoError(t, err, "once a file can be created, the next write rotates")
+	assert.Len(t, filesWithSuffix(t, dir, ".log"), 1)
 }
