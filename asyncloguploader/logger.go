@@ -169,42 +169,34 @@ func (l *Logger) flushWorker() {
 	flushList := make([]*Buffer, 0, l.shardCollection.NumShards()*2) // *2 for both buffers
 	uniqueShards := make(map[uint32]bool)                            // Track unique shards for threshold
 
-	// Age rotation (Config.RotateInterval): a timer closes a quiet logger's file once it is that old; busy
-	// loggers also hit the same limit in the file writer's size check. Runs here, on the only goroutine
-	// that writes the file. It fires rotateTimerLead early so buffered records still go to the old file.
-	var rotateTimer *time.Timer
-	var rotateC <-chan time.Time // nil (never fires) when RotateInterval is 0
-	rotateAge := l.config.RotateInterval - rotateTimerLead
-	// rotateBlocked: the timer's rotation failed. Like the 128 MB rule, the timer does not retry; every
-	// later write retries it in the file writer's size check, until one opens a new file.
+	// Age rotation (Config.RotateInterval): every FlushInterval the worker checks the file's age and closes
+	// a quiet logger's file once it is old enough; busy loggers also hit the limit in the file writer's
+	// size check. Runs here, on the only goroutine that writes the file. The check closes the file up to
+	// rotateAgeLead before RotateInterval (one tick plus a margin), so a tick always lands before the size
+	// check would rotate and buffered records still go to the old file.
+	var ageTicker *time.Ticker
+	var ageC <-chan time.Time // nil (never fires) when RotateInterval is 0
+	rotateAge := l.config.RotateInterval - rotateAgeLead(l.config.FlushInterval)
+	// rotateBlocked: the rotation failed. Like the 128 MB rule, the tick does not retry it; every later
+	// write retries it in the file writer's size check, until one opens a new file.
 	rotateBlocked := false
-	nextRotate := func() time.Duration {
-		d := time.Until(l.fileWriter.OpenedAt().Add(rotateAge))
-		if d < time.Second {
-			d = time.Second // never a busy loop, even if the file is already past its age
-		}
-		return d
-	}
 	if l.config.RotateInterval > 0 {
-		rotateTimer = time.NewTimer(nextRotate())
-		defer rotateTimer.Stop()
-		rotateC = rotateTimer.C
+		ageTicker = time.NewTicker(l.config.FlushInterval)
+		defer ageTicker.Stop()
+		ageC = ageTicker.C
 	}
 
 	for {
 		select {
-		case <-rotateC:
-			// A rotation since the timer was set (size, or a write after a failed age rotation) opened a
-			// newer file: re-arm for it.
+		case <-ageC:
+			// Not old enough yet, or a rotation (size, or a write after a failed age rotation) opened a
+			// newer file.
 			if time.Since(l.fileWriter.OpenedAt()) < rotateAge {
 				rotateBlocked = false
-				rotateTimer.Reset(nextRotate())
 				break
 			}
-			// The timer's rotation failed earlier: leave the retries to writes (prod behaviour), and only
-			// look again later for the new file they open.
+			// The rotation failed earlier: leave the retries to writes (prod behaviour).
 			if rotateBlocked {
-				rotateTimer.Reset(rotateBlockedPoll)
 				break
 			}
 			var err error
@@ -213,12 +205,7 @@ func (l *Logger) flushWorker() {
 			for _, b := range flushList {
 				uniqueShards[b.ShardID()] = true
 			}
-			if err != nil {
-				rotateBlocked = true
-				rotateTimer.Reset(rotateBlockedPoll)
-				break
-			}
-			rotateTimer.Reset(nextRotate())
+			rotateBlocked = err != nil
 
 		case buffer := <-l.flushChan:
 			// Deduplicate: Check if buffer already in list (by pointer)
@@ -417,14 +404,16 @@ func (l *Logger) Close() error {
 	return l.fileWriter.Close()
 }
 
-// rotateTimerLead is how much earlier than RotateInterval the timer closes a file, so the size check in
-// the file writer (which rotates at exactly RotateInterval, before a write) does not move the records the
-// timer is flushing into the next file.
-const rotateTimerLead = 2 * time.Second
+// rotateAgeMargin is added to one FlushInterval to give rotateAgeLead.
+const rotateAgeMargin = 2 * time.Second
 
-// rotateBlockedPoll is how often the age timer, after its rotation failed, checks whether a write has
-// since opened a new file. It only reads the file's open time; it never retries the rotation itself.
-const rotateBlockedPoll = 10 * time.Second
+// rotateAgeLead is how much earlier than RotateInterval the periodic check may close a file: one
+// FlushInterval, so some tick always falls in the window, plus a margin for a late tick. Closing early
+// keeps the size check in the file writer (which rotates at exactly RotateInterval, before a write) from
+// moving the records the check is flushing into the next file.
+func rotateAgeLead(flushInterval time.Duration) time.Duration {
+	return flushInterval + rotateAgeMargin
+}
 
 // flushAllAndRotate writes every buffer holding data, partly filled ones included, then rotates the file
 // if it is at least age old. It must run on the flushWorker goroutine. pending is the worker's

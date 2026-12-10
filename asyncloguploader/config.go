@@ -19,11 +19,12 @@ type Config struct {
 	// RotateInterval is the maximum age of a log file: a file is closed and uploaded once it is this old
 	// (time.Hour = one hour after it was opened), even if it has not reached MaxFileSize, whichever comes
 	// first. Partly filled buffers are written out first. 0 = disabled (size-based rotation only). Must be
-	// at least a minute.
+	// at least a minute. The age is checked every FlushInterval, so a file closes up to FlushInterval+2s
+	// before this age.
 	RotateInterval time.Duration
 
 	// Flush timing
-	FlushInterval time.Duration // Periodic flush trigger (default: 10s)
+	FlushInterval time.Duration // How often the file's age is checked when RotateInterval is set (default: 10s)
 	FlushTimeout  time.Duration // Wait for write completion before flush (default: 10ms)
 
 	// Upload configuration
@@ -136,6 +137,11 @@ func (c *Config) Validate() error {
 
 	if c.RotateInterval < 0 || (c.RotateInterval > 0 && c.RotateInterval < time.Minute) {
 		return fmt.Errorf("RotateInterval must be 0 or at least 1m, got %s", c.RotateInterval)
+	}
+	// The age is checked every FlushInterval, and files close up to one FlushInterval early.
+	if c.RotateInterval > 0 && 2*rotateAgeLead(c.FlushInterval) > c.RotateInterval {
+		return fmt.Errorf("FlushInterval (%s) must be well below RotateInterval (%s): at most %s",
+			c.FlushInterval, c.RotateInterval, c.RotateInterval/2-rotateAgeMargin)
 	}
 
 	// Validate GCS config if provided

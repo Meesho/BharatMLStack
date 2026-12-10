@@ -38,6 +38,14 @@ func TestConfig_RotateIntervalValidation(t *testing.T) {
 		require.Error(t, err, bad.String())
 		assert.Contains(t, err.Error(), "RotateInterval")
 	}
+	c := DefaultConfig(filepath.Join(t.TempDir(), "e.log"))
+	c.RotateInterval = time.Minute
+	c.FlushInterval = 30 * time.Second
+	require.Error(t, c.Validate(), "the age check must run well within RotateInterval")
+}
+
+func TestRotateAgeLead(t *testing.T) {
+	assert.Equal(t, 12*time.Second, rotateAgeLead(10*time.Second))
 }
 
 func newAgeWriter(t *testing.T, maxFileSize int64) (*SizeFileWriter, string) {

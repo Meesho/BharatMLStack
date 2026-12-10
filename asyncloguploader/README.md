@@ -222,9 +222,10 @@ first**. Two paths enforce it:
 
 - The size check before every write also checks the file's age, and pre-creates the next file in the
   last 10s before the limit, like the 90% rule does for size, so the swap does not wait on file creation.
-- A timer closes the file of a quiet logger that is not writing. It writes out every buffer holding data,
-  partly filled ones included, first, and fires 2s before the limit so those records stay in the old file.
-- If the next file cannot be created, it fails like the 128 MB rule: the timer does not retry, and each
+- Every `FlushInterval` (default 10s) the flush worker checks the file's age, which closes the file of a
+  quiet logger that is not writing. It writes out every buffer holding data, partly filled ones included,
+  first, and closes the file up to `FlushInterval`+2s before the limit so those records stay in the old file.
+- If the next file cannot be created, it fails like the 128 MB rule: the periodic check does not retry, and each
   later write retries the rotation; a write that fails drops its records, as a failed size rotation does.
 
 A file with nothing written to it is deleted instead of uploaded. Files are not aligned to clock hours: a
