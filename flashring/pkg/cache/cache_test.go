@@ -6,6 +6,7 @@ package cache
 import (
 	"bytes"
 	"errors"
+	"hash/crc32"
 	"math"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Meesho/BharatMLStack/flashring/internal/index"
 	"github.com/Meesho/BharatMLStack/flashring/internal/memtables"
 	filecache "github.com/Meesho/BharatMLStack/flashring/internal/shard"
 	"github.com/Meesho/BharatMLStack/flashring/internal/testutil/mountfs"
@@ -1389,6 +1391,136 @@ func TestNewWrapCache_DisableSQPoll(t *testing.T) {
 			}
 			if string(results[0].Value) != "disk-payload" {
 				t.Errorf("disk-key value = %q, want disk-payload", results[0].Value)
+			}
+		})
+	}
+}
+
+// newWrapCacheWithReadCache is newWrapCacheForTest with the smallest read
+// cache the config allows.
+func newWrapCacheWithReadCache(t *testing.T) *WrapCache {
+	t.Helper()
+	cfg := validConfig()
+	cfg.ReadCacheSize = int64(cfg.NumShards) * readCacheMinSegment
+	wc, err := NewWrapCache(cfg, mountfs.New(t))
+	if err != nil {
+		t.Fatalf("NewWrapCache: %v", err)
+	}
+	t.Cleanup(func() { _ = wc.Close() })
+	return wc
+}
+
+// putOnDisk stores key and returns where the index says its record is once
+// the memtable holding it has been flushed.
+func putOnDisk(t *testing.T, wc *WrapCache, key, value string) (shardIdx uint32, meta filecache.MGetMeta) {
+	t.Helper()
+	if err := wc.Put(key, []byte(value), testTTL); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	fillCache(t, wc)
+	shardIdx = wc.hash(key) % uint32(len(wc.shards))
+	meta = wc.shards[shardIdx].GetMetaForMGet(key, &filecache.MGetTally{})
+	if !meta.NeedsDiskRead {
+		t.Fatal("key is not served from disk after fillCache")
+	}
+	return shardIdx, meta
+}
+
+func mgetOne(t *testing.T, wc *WrapCache, key string) (string, bool) {
+	t.Helper()
+	r := wc.MGet([]string{key})[0]
+	return string(r.Value), r.Found
+}
+
+// A record MGet reads from disk goes into the read cache, and the next MGet
+// of that key is answered from it. The second half proves the source: the
+// cached record is swapped for a different valid one, and MGet returns that.
+func TestWrapCache_MGet_ServesARepeatDiskReadFromTheReadCache(t *testing.T) {
+	wc := newWrapCacheWithReadCache(t)
+	const key = "cached-key"
+	shardIdx, meta := putOnDisk(t, wc, key, "payload")
+
+	if wc.readCache.get(shardIdx, meta.FileOffset, meta.Length) != nil {
+		t.Fatal("record is in the read cache before anything read it")
+	}
+	if v, found := mgetOne(t, wc, key); !found || v != "payload" {
+		t.Fatalf("first MGet = (%q, found %v), want (payload, true)", v, found)
+	}
+	rec := wc.readCache.get(shardIdx, meta.FileOffset, meta.Length)
+	if rec == nil {
+		t.Fatal("record is not in the read cache after MGet read it from disk")
+	}
+
+	copy(rec[4+len(key):], "PAYLOAD")
+	index.ByteOrder.PutUint32(rec, crc32.ChecksumIEEE(rec[4:]))
+	wc.readCache.put(shardIdx, meta.FileOffset, rec)
+	if v, found := mgetOne(t, wc, key); !found || v != "PAYLOAD" {
+		t.Fatalf("second MGet = (%q, found %v), want the cached record (PAYLOAD, true)", v, found)
+	}
+}
+
+// The read cache is keyed by where a record sits in the log, so a key that
+// has been written again or deleted is never answered with its old value.
+func TestWrapCache_MGet_ReadCacheNeverServesAReplacedOrDeletedValue(t *testing.T) {
+	wc := newWrapCacheWithReadCache(t)
+	const key = "replaced-key"
+	shardIdx, old := putOnDisk(t, wc, key, "old-value")
+	if v, _ := mgetOne(t, wc, key); v != "old-value" {
+		t.Fatalf("MGet = %q, want old-value", v)
+	}
+	if wc.readCache.get(shardIdx, old.FileOffset, old.Length) == nil {
+		t.Fatal("old value is not in the read cache, so this test proves nothing")
+	}
+
+	if err := wc.Put(key, []byte("new-value"), testTTL); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if v, found := mgetOne(t, wc, key); !found || v != "new-value" {
+		t.Fatalf("MGet right after Put = (%q, found %v), want (new-value, true)", v, found)
+	}
+	fillCache(t, wc) // the new value moves to disk, at a new offset
+	if v, found := mgetOne(t, wc, key); !found || v != "new-value" {
+		t.Fatalf("MGet after the new value reached disk = (%q, found %v), want (new-value, true)", v, found)
+	}
+
+	if !wc.Delete(key) {
+		t.Fatal("Delete reported the key missing")
+	}
+	if v, found := mgetOne(t, wc, key); found {
+		t.Fatalf("MGet after Delete = (%q, found), want not found", v)
+	}
+}
+
+// A cached record that fails validation is ignored and the key is read from
+// disk as if the cache had missed.
+func TestWrapCache_MGet_DamagedCachedRecordFallsBackToDisk(t *testing.T) {
+	wc := newWrapCacheWithReadCache(t)
+	const key = "damaged-key"
+	shardIdx, meta := putOnDisk(t, wc, key, "payload")
+	wc.readCache.put(shardIdx, meta.FileOffset, make([]byte, meta.Length)) // all zeros: bad CRC
+
+	if v, found := mgetOne(t, wc, key); !found || v != "payload" {
+		t.Fatalf("MGet = (%q, found %v), want the disk value (payload, true)", v, found)
+	}
+}
+
+func TestConfig_Validate_ReadCacheSizeNeedsOneMiBPerShard(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+		want error
+	}{
+		{"zero turns it off", 0, nil},
+		{"one MiB per shard", 4 * readCacheMinSegment, nil},
+		{"one byte short", 4*readCacheMinSegment - 1, ErrReadCacheSizeTooSmall},
+		{"negative", -1, ErrReadCacheSizeTooSmall},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.NumShards = 4
+			cfg.ReadCacheSize = tc.size
+			if err := cfg.validate(); err != tc.want {
+				t.Fatalf("validate() = %v, want %v", err, tc.want)
 			}
 		})
 	}

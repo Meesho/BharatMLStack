@@ -370,7 +370,7 @@ func TestShardCache_ValidateAndExtract_HappyPath(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 	meta := sc.GetMetaForMGet("vk", &MGetTally{})
-	val, ok := sc.ValidateAndExtract(meta.Value, "vk", meta.Length, false)
+	val, ok := sc.ValidateAndExtract(meta.Value, "vk", meta.Length, ReadPathMemtable)
 	if !ok {
 		t.Fatal("ValidateAndExtract returned ok=false")
 	}
@@ -384,13 +384,13 @@ func TestShardCache_ValidateAndExtract_BadLength(t *testing.T) {
 	defer cleanup()
 
 	// length=3 < 4 (CRC32 prefix) → BAD_LENGTH branch.
-	_, ok := sc.ValidateAndExtract([]byte{1, 2, 3, 4}, "k", 3, false)
+	_, ok := sc.ValidateAndExtract([]byte{1, 2, 3, 4}, "k", 3, ReadPathMemtable)
 	if ok {
 		t.Fatal("ok = true for length<4")
 	}
 
 	// length exceeds buffer length.
-	_, ok = sc.ValidateAndExtract([]byte{1, 2, 3, 4}, "k", 10, false)
+	_, ok = sc.ValidateAndExtract([]byte{1, 2, 3, 4}, "k", 10, ReadPathMemtable)
 	if ok {
 		t.Fatal("ok = true for length > len(buf)")
 	}
@@ -408,7 +408,7 @@ func TestShardCache_ValidateAndExtract_BadCRC(t *testing.T) {
 	corrupted := make([]byte, len(meta.Value))
 	copy(corrupted, meta.Value)
 	corrupted[4] ^= 0xFF
-	_, ok := sc.ValidateAndExtract(corrupted, "crc", meta.Length, false)
+	_, ok := sc.ValidateAndExtract(corrupted, "crc", meta.Length, ReadPathMemtable)
 	if ok {
 		t.Fatal("ok = true on corrupted CRC")
 	}
@@ -423,7 +423,7 @@ func TestShardCache_ValidateAndExtract_KeyMismatch(t *testing.T) {
 	}
 	meta := sc.GetMetaForMGet("orig", &MGetTally{})
 	// Ask for the wrong key, same length.
-	_, ok := sc.ValidateAndExtract(meta.Value, "diff", meta.Length, false)
+	_, ok := sc.ValidateAndExtract(meta.Value, "diff", meta.Length, ReadPathMemtable)
 	if ok {
 		t.Fatal("ok = true with mismatched key")
 	}
@@ -1000,7 +1000,7 @@ func TestValidateAndExtract_LengthUnderflow_ReturnsFalseNoPanic(t *testing.T) {
 					t.Fatalf("ValidateAndExtract panicked (regression of C1): %v", r)
 				}
 			}()
-			val, ok := sc.ValidateAndExtract(tc.buf, key, tc.length, false)
+			val, ok := sc.ValidateAndExtract(tc.buf, key, tc.length, ReadPathMemtable)
 			if ok {
 				t.Fatalf("ok = true for length=%d bufLen=%d; want bad-length miss", tc.length, len(tc.buf))
 			}
@@ -1171,7 +1171,7 @@ func TestShardCache_MemtableHit_ValueSurvivesPageReuse(t *testing.T) {
 		t.Fatal("Get(first) not found")
 	}
 	meta := sc.GetMetaForMGet("first", &MGetTally{})
-	mgot, ok := sc.ValidateAndExtract(meta.Value, "first", meta.Length, false)
+	mgot, ok := sc.ValidateAndExtract(meta.Value, "first", meta.Length, ReadPathMemtable)
 	if !ok {
 		t.Fatal("MGet path did not find first")
 	}
@@ -1235,19 +1235,20 @@ func TestShardCache_StaggeredFirstMemtable_EntryLargerThanRemainingRoom(t *testi
 
 func TestBadCRCTags(t *testing.T) {
 	cases := []struct {
-		fromDisk  bool
+		readPath  string
 		storedCRC uint32
 		want      []string
 	}{
-		{false, 0xDEADBEEF, []string{"read_path:memtable", "stored_crc:nonzero"}},
-		{false, 0, []string{"read_path:memtable", "stored_crc:zero"}},
-		{true, 0xDEADBEEF, []string{"read_path:disk", "stored_crc:nonzero"}},
-		{true, 0, []string{"read_path:disk", "stored_crc:zero"}},
+		{ReadPathMemtable, 0xDEADBEEF, []string{"read_path:memtable", "stored_crc:nonzero"}},
+		{ReadPathMemtable, 0, []string{"read_path:memtable", "stored_crc:zero"}},
+		{ReadPathDisk, 0xDEADBEEF, []string{"read_path:disk", "stored_crc:nonzero"}},
+		{ReadPathDisk, 0, []string{"read_path:disk", "stored_crc:zero"}},
+		{ReadPathReadCache, 0xDEADBEEF, []string{"read_path:read_cache", "stored_crc:nonzero"}},
 	}
 	for _, tc := range cases {
-		got := badCRCTags(tc.fromDisk, tc.storedCRC)
+		got := badCRCTags(tc.readPath, tc.storedCRC)
 		if len(got) != len(tc.want) || got[0] != tc.want[0] || got[1] != tc.want[1] {
-			t.Errorf("badCRCTags(%v, %#x) = %v, want %v", tc.fromDisk, tc.storedCRC, got, tc.want)
+			t.Errorf("badCRCTags(%v, %#x) = %v, want %v", tc.readPath, tc.storedCRC, got, tc.want)
 		}
 	}
 }

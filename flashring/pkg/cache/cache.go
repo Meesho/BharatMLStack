@@ -83,9 +83,18 @@ type Config struct {
 
 	// EnableHotReadProbe turns on the MGet hot-read probe, which estimates
 	// how many disk reads an in-memory read cache would serve. It holds
-	// about 61 MB per cache and reports only when metrics are enabled.
+	// about 103 MB per cache and reports only when metrics are enabled.
 	// Default false.
 	EnableHotReadProbe bool
+
+	// ReadCacheSize is the memory, in bytes, MGet may use to keep records it
+	// has just read from disk, so that reading them again skips the disk.
+	// It is the read cache's whole footprint, lookup tables included, split
+	// evenly between shards and mapped outside the Go heap, so it adds to
+	// the process's memory but not to GOMEMLIMIT's accounting.
+	// 0 (the default) turns the read cache off; otherwise each shard's
+	// share must be at least 1 MiB. Get does not use it.
+	ReadCacheSize int64
 
 	// FreqBands holds three upper bounds in [cold, warm, hot] order.
 	// RecencyBands holds three upper bounds in [hot, warm, cold] order
@@ -123,6 +132,8 @@ var (
 
 	ErrGridSearchNeedsDurationAndEpsilon = fmt.Errorf("GridSearchEnabled needs SampleDuration > 0 and GridSearchEpsilon > 0")
 
+	ErrReadCacheSizeTooSmall = fmt.Errorf("ReadCacheSize must be 0 or at least 1 MiB per shard")
+
 	// ErrCacheClosed is returned by Put after Close.
 	ErrCacheClosed = fmt.Errorf("cache is closed")
 )
@@ -152,6 +163,7 @@ func (c *Config) validate() error {
 		{len(c.FreqBands) != 3 || len(c.RecencyBands) != 3, ErrBandsNeedThreeValues},
 		// !(eps > 0), not eps <= 0: NaN fails every comparison and would never converge.
 		{c.GridSearchEnabled && (c.SampleDuration <= 0 || !(c.GridSearchEpsilon > 0) || math.IsInf(c.GridSearchEpsilon, 1)), ErrGridSearchNeedsDurationAndEpsilon},
+		{c.ReadCacheSize != 0 && c.ReadCacheSize < int64(c.NumShards)*readCacheMinSegment, ErrReadCacheSizeTooSmall},
 	}
 	for _, ch := range checks {
 		if ch.cond {
@@ -184,6 +196,7 @@ type WrapCache struct {
 	hitRateStopped chan struct{}
 
 	hotReadProbe *hotReadProbe // nil unless Config.EnableHotReadProbe and metrics are on
+	readCache    *readCache    // nil unless Config.ReadCacheSize > 0
 }
 
 // hitRateSampleInterval is how often the cache hands the predictor a
@@ -318,6 +331,14 @@ func NewWrapCache(config Config, mountPoint string) (*WrapCache, error) {
 	}
 	if config.EnableHotReadProbe && metrics.Enabled() {
 		wc.hotReadProbe = newHotReadProbe()
+	}
+	if config.ReadCacheSize > 0 {
+		rc, err := newReadCache(config.ReadCacheSize, len(shards))
+		if err != nil {
+			_ = wc.Close()
+			return nil, err
+		}
+		wc.readCache = rc
 	}
 	if config.GridSearchEnabled {
 		wc.hitRateStop = make(chan struct{})
@@ -549,6 +570,7 @@ func (wc *WrapCache) close() {
 	}
 	wc.iouringReader.Close()
 	wc.iouringWriter.Close()
+	wc.readCache.close()
 	// The feeder must be gone before the predictor closes its channel: a
 	// sample sent after that would panic.
 	if wc.hitRateStop != nil {
@@ -628,6 +650,7 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 		scratch    mgetShardTally
 		probeHits  [len(hotReadProbeSizes)]int64
 		probeReads int64
+		cacheHits  int64 // keys the read cache served in place of a disk read
 	)
 	// The per-shard tallies are only ever read by the metrics emit, so with
 	// metrics off (or no keys) every update lands in scratch instead.
@@ -648,6 +671,14 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 		lookups.Emit()
 		emitMGetShardTally(perShard, metrics.Count)
 		wc.hotReadProbe.emit(probeReads, &probeHits)
+		if wc.readCache != nil {
+			if cacheHits > 0 {
+				metrics.Count(metrics.KEY_READ_CACHE_HITS, cacheHits, []string{})
+			}
+			if n := int64(len(diskReads)); n > 0 {
+				metrics.Count(metrics.KEY_READ_CACHE_MISSES, n, []string{})
+			}
+		}
 	}()
 
 	// ── Phase 1: index lookups + memtable checks (sequential, all in-memory) ──
@@ -671,7 +702,7 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 
 		// Memtable hit — validate and return inline.
 		if meta.Value != nil {
-			val, ok := wc.shards[shardIdx].ValidateAndExtract(meta.Value, key, meta.Length, false)
+			val, ok := wc.shards[shardIdx].ValidateAndExtract(meta.Value, key, meta.Length, filecache.ReadPathMemtable)
 			if ok {
 				hits++
 				tally.hits++
@@ -686,8 +717,27 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 			continue
 		}
 
-		// Needs disk read — collect for coalescing.
+		// Needs disk read — unless the read cache holds the record, collect
+		// for coalescing. A cached record goes through the same validation
+		// and rewrite decision as one read from disk.
 		if meta.NeedsDiskRead {
+			if rec := wc.readCache.get(shardIdx, meta.FileOffset, meta.Length); rec != nil {
+				// The copy was CRC-checked when it came off disk, so a
+				// mismatch now is in-memory corruption, tagged as its own path.
+				if val, ok := wc.shards[shardIdx].ValidateAndExtract(rec, key, meta.Length, filecache.ReadPathReadCache); ok {
+					hits++
+					tally.hits++
+					cacheHits++
+					results[i] = MGetResult{Value: val, Found: true}
+					if meta.ShouldReWrite {
+						tally.rewrites++
+						valCopy := make([]byte, len(val))
+						copy(valCopy, val)
+						go wc.rewrite(key, valCopy, meta.RemainingTTL)
+					}
+					continue
+				}
+			}
 			diskReads = append(diskReads, pendingEntry{
 				keyIdx:   i,
 				key:      key,
@@ -793,12 +843,13 @@ func (wc *WrapCache) MGet(keys []string) []MGetResult {
 			}
 
 			keyBuf := coalescedBuf[bufOffset : bufOffset+int(dr.meta.Length)]
-			val, ok := wc.shards[dr.shardIdx].ValidateAndExtract(keyBuf, dr.key, dr.meta.Length, true)
+			val, ok := wc.shards[dr.shardIdx].ValidateAndExtract(keyBuf, dr.key, dr.meta.Length, filecache.ReadPathDisk)
 			if ok {
 				hits++
 				shardTally(dr.shardIdx).hits++
 				probeReads++
 				wc.hotReadProbe.admit(dr.hash, dr.probeHit, &probeHits)
+				wc.readCache.put(dr.shardIdx, dr.meta.FileOffset, keyBuf)
 				results[dr.keyIdx] = MGetResult{Value: val, Found: true}
 			}
 			if dr.meta.ShouldReWrite && ok {

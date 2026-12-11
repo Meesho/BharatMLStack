@@ -18,14 +18,14 @@ func TestHotReadProbe_CountsRepeatReadsUntilSlotIsTaken(t *testing.T) {
 	}
 
 	p.read(h, &hits)
-	if want := [len(hotReadProbeSizes)]int64{1, 1, 1, 1, 1}; hits != want {
+	if want := [len(hotReadProbeSizes)]int64{1, 1, 1, 1, 1, 1}; hits != want {
 		t.Fatalf("repeat read: hits = %v, want %v", hits, want)
 	}
 
 	// A hash that shares h's slot in the smallest table only evicts it there.
 	p.read(h+uint32(hotReadProbeSizes[0]), &hits)
 	p.read(h, &hits)
-	if want := [len(hotReadProbeSizes)]int64{1, 2, 2, 2, 2}; hits != want {
+	if want := [len(hotReadProbeSizes)]int64{1, 2, 2, 2, 2, 2}; hits != want {
 		t.Fatalf("after eviction from the smallest table: hits = %v, want %v", hits, want)
 	}
 }

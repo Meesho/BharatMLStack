@@ -8,10 +8,9 @@ import (
 )
 
 // hotReadProbeSizes are the cache capacities under test, in entries. At a
-// 2 KiB mean entry they stand for roughly 0.25, 1, 4, 8 and 16 GiB of cached
-// values. Powers of two: a slot is picked by masking. At most 8 sizes: lookup
-// reports them as bits of a uint8.
-var hotReadProbeSizes = [...]int{1 << 17, 1 << 19, 1 << 21, 1 << 22, 1 << 23}
+// 2 KiB mean entry they stand for roughly 0.25, 1, 4, 8, 16 and 20 GiB of
+// cached values. At most 8 sizes: lookup reports them as bits of a uint8.
+var hotReadProbeSizes = [...]int{1 << 17, 1 << 19, 1 << 21, 1 << 22, 1 << 23, 10 << 20}
 
 // hotReadProbe estimates how many disk reads an in-memory cache of recently
 // read entries would have served, without building one. Each size under test
@@ -24,7 +23,7 @@ var hotReadProbeSizes = [...]int{1 << 17, 1 << 19, 1 << 21, 1 << 22, 1 << 23}
 // what an LRU of the same size would serve: one slot per hash evicts a key
 // sooner than an LRU when another key collides with it, and keeps it longer
 // when none does. Puts are ignored, which models a cache that is refreshed
-// on Put and survives rewrites. It holds 4 bytes per entry, about 61 MB in
+// on Put and survives rewrites. It holds 4 bytes per entry, about 103 MB in
 // all.
 type hotReadProbe struct {
 	tables [len(hotReadProbeSizes)][]atomic.Uint32
@@ -46,7 +45,7 @@ func (p *hotReadProbe) slot(i int, h uint32) (*atomic.Uint32, uint32) {
 	if h == 0 {
 		h = 1
 	}
-	return &p.tables[i][h&uint32(len(p.tables[i])-1)], h
+	return &p.tables[i][h%uint32(len(p.tables[i]))], h
 }
 
 // lookup reports which sizes hold the key hashed to h, as bit i for size i.

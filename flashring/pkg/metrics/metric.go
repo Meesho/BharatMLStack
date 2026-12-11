@@ -58,6 +58,11 @@ const (
 	// entries would have served instead.
 	KEY_HOT_READ_PROBE_READS = "flashring_hot_read_probe_reads"
 	KEY_HOT_READ_PROBE_HITS  = "flashring_hot_read_probe_hits"
+
+	// Read cache (pkg/cache.Config.ReadCacheSize): keys MGet served from
+	// memory in place of a disk read, and keys it still sent to disk.
+	KEY_READ_CACHE_HITS   = "flashring_read_cache_hits"
+	KEY_READ_CACHE_MISSES = "flashring_read_cache_misses"
 )
 
 // Rewrite predictor tag keys
@@ -76,7 +81,7 @@ const (
 	TAG_VALUE_P50          = "p50"
 	TAG_VALUE_P99          = "p99"
 	TAG_SHARD_IDX          = "shard_idx"
-	TAG_READ_PATH          = "read_path"  // memtable | disk
+	TAG_READ_PATH          = "read_path"  // memtable | disk | read_cache
 	TAG_STORED_CRC         = "stored_crc" // zero | nonzero
 	TAG_CACHE_ENTRIES      = "cache_entries"
 )

@@ -249,7 +249,11 @@ func (fc *ShardCache) Get(key string) (bool, []byte, uint16, bool, bool) {
 	computedCR32 := crc32.ChecksumIEEE(buf[4:length])
 	gotKey := string(buf[4 : 4+len(key)])
 	if gotCR32 != computedCR32 {
-		metrics.Incr(metrics.KEY_BAD_CR32_COUNT, badCRCTags(mt == nil, gotCR32))
+		readPath := ReadPathMemtable
+		if mt == nil {
+			readPath = ReadPathDisk
+		}
+		metrics.Incr(metrics.KEY_BAD_CR32_COUNT, badCRCTags(readPath, gotCR32))
 		return false, nil, 0, false, shouldReWrite
 	}
 	if gotKey != key {
@@ -531,21 +535,26 @@ func (fc *ShardCache) CollectCoalescedRead(pr *CoalescedPendingRead) []byte {
 // flush failed and was never written. So stored_crc:zero on read_path:disk
 // is the TrimHead race only while flashring_memtable_flush_error_count is
 // flat; stored_crc:nonzero is an overwritten or torn record.
-func badCRCTags(fromDisk bool, storedCRC uint32) []string {
-	path, crc := "memtable", "nonzero"
-	if fromDisk {
-		path = "disk"
-	}
+func badCRCTags(readPath string, storedCRC uint32) []string {
+	crc := "nonzero"
 	if storedCRC == 0 {
 		crc = "zero"
 	}
-	return metrics.BuildTag(metrics.NewTag(metrics.TAG_READ_PATH, path), metrics.NewTag(metrics.TAG_STORED_CRC, crc))
+	return metrics.BuildTag(metrics.NewTag(metrics.TAG_READ_PATH, readPath), metrics.NewTag(metrics.TAG_STORED_CRC, crc))
 }
 
+// Where MGet got the record it hands to ValidateAndExtract.
+const (
+	ReadPathMemtable  = "memtable"
+	ReadPathDisk      = "disk"
+	ReadPathReadCache = "read_cache"
+)
+
 // ValidateAndExtract checks the CRC32 and key, then extracts the value from
-// a raw data buffer. Used by MGet for both memtable and disk-read results;
-// fromDisk only tags the bad-CRC counter.
-func (fc *ShardCache) ValidateAndExtract(buf []byte, key string, length uint16, fromDisk bool) ([]byte, bool) {
+// a raw data buffer. Used by MGet for memtable, disk-read and read-cache
+// results; readPath, one of the ReadPath constants, only tags the bad-CRC
+// counter.
+func (fc *ShardCache) ValidateAndExtract(buf []byte, key string, length uint16, readPath string) ([]byte, bool) {
 	// length must cover CRC (4) + key + value. If it's smaller than
 	// 4 + len(key), the key-slice below would panic. Also guard the
 	// upper bound against buf.
@@ -556,7 +565,7 @@ func (fc *ShardCache) ValidateAndExtract(buf []byte, key string, length uint16, 
 	gotCRC := index.ByteOrder.Uint32(buf[0:4])
 	computedCRC := crc32.ChecksumIEEE(buf[4:length])
 	if gotCRC != computedCRC {
-		metrics.Incr(metrics.KEY_BAD_CR32_COUNT, badCRCTags(fromDisk, gotCRC))
+		metrics.Incr(metrics.KEY_BAD_CR32_COUNT, badCRCTags(readPath, gotCRC))
 		return nil, false
 	}
 	gotKey := string(buf[4 : 4+len(key)])
